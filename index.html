@@ -101,11 +101,11 @@
   <div class="drive-status-row"><div><strong id="driveAccountStatus" role="status" aria-live="polite">Not connected</strong><small id="selectedFolderLabel">No Movies folder selected</small></div><span class="status" id="driveConfigStatus">Checking configuration…</span></div>
   <div class="reconnect-banner" id="reconnectBanner"><span>Your Google session expired. Reconnect to continue playback.</span><button class="primary" id="reconnectDrive">Reconnect / Refresh Session</button></div>
   <div class="settings-actions"><button class="primary" id="connectDrive">Sign in with Google</button><button class="btn" id="selectFolder">Choose / Change Movies Folder</button><button class="btn" id="refreshDrive">Refresh Movies</button><button class="btn danger" id="disconnectDrive">Disconnect</button></div>
-  <p id="driveHelp" style="margin-top:14px">Choose your Movies folder in Google Picker. You can navigate through Drive folders before selecting one. CloudPlayer lists supported video files and matching WebVTT subtitles in that folder. Subfolders can also be opened from the Movies page.</p>
+  <p id="driveHelp" style="margin-top:14px">Use the built-in CloudPlayer Drive browser to browse My Drive or Shared with me and choose a Movies folder. Supported video extensions: MP4, MKV, MOV, WebM, AVI and M4V. If Chrome cannot decode a supported file, CloudPlayer can attempt a local FFmpeg WebAssembly conversion to H.264/AAC MP4. Large conversions can be slow and use substantial browser memory.</p>
  </div>
  <div class="settings-card"><h3>Manual movie links</h3><p>For quick testing, add a direct video URL. An optional WebVTT (.vtt) subtitle URL can be attached. Links are saved only in this browser.</p>
   <div class="field"><label for="manualTitle">Movie title</label><input id="manualTitle" placeholder="Movie title"></div>
-  <div class="field"><label for="manualUrl">Direct video URL (.mp4, .webm, .m4v, .mov)</label><input id="manualUrl" placeholder="https://example.com/movie.mp4"></div>
+  <div class="field"><label for="manualUrl">Direct video URL (.mp4, .mkv, .mov, .webm, .avi, .m4v)</label><input id="manualUrl" placeholder="https://example.com/movie.mp4"></div>
   <div class="field"><label for="manualVtt">Subtitle URL (optional .vtt)</label><input id="manualVtt" placeholder="https://example.com/movie.vtt"></div>
   <div class="settings-actions"><button class="primary" id="addManual">Add movie</button></div>
   <div id="manualList" style="margin-top:16px"></div>
@@ -124,6 +124,6 @@
 </div>
 
 <script src="./config.js"></script>
-<script src="./app.js" defer></script>
+<script src="./app.js?v=cp-compat-20270101" defer></script>
 </body>
 </html>
