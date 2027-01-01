@@ -32,6 +32,15 @@
   let activeConvertedUrl = '';
   let playbackVersion = 0;
 
+  // Converted copies are cached locally so a movie that needed FFmpeg once
+  // can open quickly next time. The original Google Drive file is never changed.
+  const CONVERTED_CACHE_DB = 'cloudplayer-converted-cache-v1';
+  const CONVERTED_CACHE_VIDEO_STORE = 'videos';
+  const CONVERTED_CACHE_META_STORE = 'metadata';
+  const MAX_CACHED_VIDEO_BYTES = 750 * 1024 * 1024;
+  const MAX_CONVERTED_CACHE_BYTES = 1536 * 1024 * 1024;
+  let convertedCacheDbPromise = null;
+
   let movies = [];
   let currentMovie = null;
   let manualMovies = readJSON('cp_manual', []);
@@ -102,6 +111,179 @@
       if (json && json !== '{}') return json;
     } catch (_) { /* ignore */ }
     return String(error);
+  }
+
+  function convertedCacheKey(movie) {
+    const identity = movie.driveId
+      ? `drive:${movie.driveId}:${movie.modifiedTime || movie.created || ''}:${movie.size || ''}`
+      : `url:${movie.url || ''}`;
+    return `cloudplayer-v1:${identity}`;
+  }
+
+  function openConvertedCache() {
+    if (!('indexedDB' in window)) {
+      return Promise.reject(new Error('IndexedDB is not available in this browser.'));
+    }
+    if (!convertedCacheDbPromise) {
+      convertedCacheDbPromise = new Promise((resolve, reject) => {
+        const request = indexedDB.open(CONVERTED_CACHE_DB, 1);
+        request.onupgradeneeded = () => {
+          const db = request.result;
+          if (!db.objectStoreNames.contains(CONVERTED_CACHE_VIDEO_STORE)) {
+            db.createObjectStore(CONVERTED_CACHE_VIDEO_STORE, { keyPath: 'key' });
+          }
+          if (!db.objectStoreNames.contains(CONVERTED_CACHE_META_STORE)) {
+            const metadata = db.createObjectStore(CONVERTED_CACHE_META_STORE, { keyPath: 'key' });
+            metadata.createIndex('lastUsed', 'lastUsed', { unique: false });
+          }
+        };
+        request.onsuccess = () => {
+          const db = request.result;
+          db.onversionchange = () => db.close();
+          resolve(db);
+        };
+        request.onerror = () => reject(request.error || new Error('Could not open local video cache.'));
+        request.onblocked = () => reject(new Error('The local video cache is busy in another tab.'));
+      }).catch(error => {
+        convertedCacheDbPromise = null;
+        throw error;
+      });
+    }
+    return convertedCacheDbPromise;
+  }
+
+  function idbTransactionDone(transaction) {
+    return new Promise((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error || new Error('Local cache transaction failed.'));
+      transaction.onabort = () => reject(transaction.error || new Error('Local cache transaction was cancelled.'));
+    });
+  }
+
+  function idbRequestResult(request) {
+    return new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error || new Error('Local cache request failed.'));
+    });
+  }
+
+  async function getCachedConvertedVideo(movie) {
+    try {
+      const db = await openConvertedCache();
+      const key = convertedCacheKey(movie);
+      const transaction = db.transaction(
+        [CONVERTED_CACHE_VIDEO_STORE, CONVERTED_CACHE_META_STORE],
+        'readwrite'
+      );
+      const done = idbTransactionDone(transaction);
+      const videoRequest = transaction.objectStore(CONVERTED_CACHE_VIDEO_STORE).get(key);
+      let cachedBlob = null;
+      videoRequest.onsuccess = () => {
+        const record = videoRequest.result;
+        if (record?.blob instanceof Blob && record.blob.size) {
+          cachedBlob = record.blob;
+          transaction.objectStore(CONVERTED_CACHE_META_STORE).put({
+            key,
+            size: record.blob.size,
+            lastUsed: Date.now(),
+            title: movie.title || 'CloudPlayer video'
+          });
+        }
+      };
+      videoRequest.onerror = () => {
+        try { transaction.abort(); } catch (_) { /* already finished */ }
+      };
+      await done;
+      return cachedBlob;
+    } catch (error) {
+      console.warn('CloudPlayer local converted-video cache could not be read:', error);
+      return null;
+    }
+  }
+
+  async function trimConvertedVideoCache(db, targetBytes = MAX_CONVERTED_CACHE_BYTES) {
+    const readTransaction = db.transaction(CONVERTED_CACHE_META_STORE, 'readonly');
+    const readDone = idbTransactionDone(readTransaction);
+    const records = await idbRequestResult(
+      readTransaction.objectStore(CONVERTED_CACHE_META_STORE).getAll()
+    );
+    await readDone;
+
+    let totalBytes = records.reduce((sum, item) => sum + (Number(item.size) || 0), 0);
+    if (totalBytes <= targetBytes) return;
+
+    records.sort((a, b) => (Number(a.lastUsed) || 0) - (Number(b.lastUsed) || 0));
+    const removeKeys = [];
+    for (const record of records) {
+      if (totalBytes <= targetBytes) break;
+      removeKeys.push(record.key);
+      totalBytes -= Number(record.size) || 0;
+    }
+
+    if (!removeKeys.length) return;
+    const deleteTransaction = db.transaction(
+      [CONVERTED_CACHE_VIDEO_STORE, CONVERTED_CACHE_META_STORE],
+      'readwrite'
+    );
+    const deleteDone = idbTransactionDone(deleteTransaction);
+    const videos = deleteTransaction.objectStore(CONVERTED_CACHE_VIDEO_STORE);
+    const metadata = deleteTransaction.objectStore(CONVERTED_CACHE_META_STORE);
+    removeKeys.forEach(key => {
+      videos.delete(key);
+      metadata.delete(key);
+    });
+    await deleteDone;
+  }
+
+  async function saveConvertedVideoToCache(movie, blob) {
+    if (!(blob instanceof Blob) || !blob.size || blob.size > MAX_CACHED_VIDEO_BYTES) {
+      return false;
+    }
+
+    const db = await openConvertedCache();
+    const key = convertedCacheKey(movie);
+    const record = {
+      key,
+      blob,
+      size: blob.size,
+      lastUsed: Date.now(),
+      title: movie.title || 'CloudPlayer video'
+    };
+
+    try {
+      const transaction = db.transaction(
+        [CONVERTED_CACHE_VIDEO_STORE, CONVERTED_CACHE_META_STORE],
+        'readwrite'
+      );
+      const done = idbTransactionDone(transaction);
+      transaction.objectStore(CONVERTED_CACHE_VIDEO_STORE).put({ key, blob });
+      transaction.objectStore(CONVERTED_CACHE_META_STORE).put({
+        key, size: blob.size, lastUsed: record.lastUsed, title: record.title
+      });
+      await done;
+    } catch (error) {
+      const quotaExceeded =
+        error?.name === 'QuotaExceededError' || /quota|storage full/i.test(describeError(error));
+      if (!quotaExceeded) throw error;
+
+      // Free older cached copies and retry once if browser quota was reached.
+      await trimConvertedVideoCache(db, 0).catch(() => {});
+      const retry = db.transaction(
+        [CONVERTED_CACHE_VIDEO_STORE, CONVERTED_CACHE_META_STORE],
+        'readwrite'
+      );
+      const retryDone = idbTransactionDone(retry);
+      retry.objectStore(CONVERTED_CACHE_VIDEO_STORE).put({ key, blob });
+      retry.objectStore(CONVERTED_CACHE_META_STORE).put({
+        key, size: blob.size, lastUsed: record.lastUsed, title: record.title
+      });
+      await retryDone;
+    }
+
+    await trimConvertedVideoCache(db).catch(error => {
+      console.warn('CloudPlayer cache cleanup could not finish:', error);
+    });
+    return true;
   }
 
   function movieKey(movie) {
@@ -498,6 +680,41 @@
     });
   }
 
+  async function openConvertedBlob(movie, convertedBlob, requestedVersion, fromCache = false) {
+    if (requestedVersion !== playbackVersion || currentMovie !== movie) return;
+    if (activeConvertedUrl) URL.revokeObjectURL(activeConvertedUrl);
+
+    activeConvertedUrl = URL.createObjectURL(convertedBlob);
+    usingConvertedPlayback = true;
+    video.pause();
+
+    video.addEventListener(
+      'loadedmetadata',
+      () => {
+        if (requestedVersion !== playbackVersion || currentMovie !== movie) return;
+        applyAspectRatio($('aspectRatio').value, false);
+        const saved = getPosition(movie);
+        if (saved > 0 && saved < video.duration - 5) video.currentTime = saved;
+        $('duration').textContent = fmt(video.duration);
+        showLoading(false);
+      },
+      { once: true }
+    );
+
+    video.src = activeConvertedUrl;
+    video.load();
+    showLoading(true, fromCache ? 'Opening saved compatible copy…' : 'Converted successfully. Opening video…');
+
+    try {
+      await video.play();
+    } catch (_) {
+      if (requestedVersion === playbackVersion) {
+        showLoading(false);
+        toast(fromCache ? 'Saved copy is ready. Press Play to start.' : 'Video converted. Press Play to start.');
+      }
+    }
+  }
+
   async function convertForBrowserPlayback(movie, requestedVersion) {
     if (compatibilityBusy) return;
 
@@ -559,36 +776,13 @@
       );
       const convertedBlob = new Blob([outputBytes], { type: 'video/mp4' });
 
-      if (activeConvertedUrl) URL.revokeObjectURL(activeConvertedUrl);
-      activeConvertedUrl = URL.createObjectURL(convertedBlob);
-      usingConvertedPlayback = true;
+      // Save a local copy in the background. This does not delay playback;
+      // the next time this movie is opened, CloudPlayer can skip FFmpeg.
+      saveConvertedVideoToCache(movie, convertedBlob).catch(error => {
+        console.warn('CloudPlayer could not cache the converted video:', error);
+      });
 
-      video.pause();
-
-      video.addEventListener(
-        'loadedmetadata',
-        () => {
-          if (requestedVersion !== playbackVersion) return;
-          applyAspectRatio($('aspectRatio').value, false);
-          const saved = getPosition(movie);
-          if (saved > 0 && saved < video.duration - 5) video.currentTime = saved;
-          $('duration').textContent = fmt(video.duration);
-          showLoading(false);
-        },
-        { once: true }
-      );
-
-      video.src = activeConvertedUrl;
-      video.load();
-
-      showLoading(true, 'Converted successfully. Opening video…');
-
-      try {
-        await video.play();
-      } catch (_) {
-        showLoading(false);
-        toast('Video converted. Press Play to start.');
-      }
+      await openConvertedBlob(movie, convertedBlob, requestedVersion, false);
     } catch (error) {
       if (requestedVersion === playbackVersion) {
         usingConvertedPlayback = false;
@@ -1458,6 +1652,7 @@
           subtitleId: subtitle?.id || null,
           source: 'Google Drive',
           created: Date.parse(file.modifiedTime || '') || 0,
+          modifiedTime: file.modifiedTime || '',
           size: Number(file.size) || 0,
           mimeType: file.mimeType || ''
         };
@@ -1650,10 +1845,23 @@
       $('cc').classList.remove('selected');
     }
 
+    const thisPlayback = playbackVersion;
+
+    // A movie converted before can be opened from IndexedDB without
+    // downloading and converting the original file again.
+    showLoading(true, 'Checking for a saved compatible copy…');
+    const cachedBlob = await getCachedConvertedVideo(movie);
+    if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
+
+    if (cachedBlob) {
+      currentFallbackAttempted = true;
+      await openConvertedBlob(movie, cachedBlob, thisPlayback, true);
+      render();
+      return;
+    }
+
     video.src = movie.url;
     video.load();
-
-    const thisPlayback = playbackVersion;
 
     video.addEventListener(
       'loadedmetadata',
