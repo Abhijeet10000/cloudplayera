@@ -13,27 +13,21 @@
   ].join(' ');
   const video = $('video');
 
-  // FFmpeg.wasm is loaded only when the browser cannot decode one of
-  // CloudPlayer's six allowed video formats.
   const FFMPEG_VERSION = '0.12.10';
   const FFMPEG_PACKAGE_BASE = `https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@${FFMPEG_VERSION}/dist/umd`;
-  // IMPORTANT: use the ESM core build. The UMD core cannot be imported
-  // dynamically by FFmpeg's module worker and causes:
-  // "failed to import ffmpeg-core.js" / "could not start: undefined".
   const FFMPEG_CORE_BASE = `https://cdn.jsdelivr.net/npm/@ffmpeg/core@${FFMPEG_VERSION}/dist/esm`;
 
   let ffmpegInstance = null;
   let ffmpegLoadPromise = null;
   let ffmpegResourceUrls = [];
   let ffmpegLogTail = [];
-  let compatibilityBusy = false;
+  const activeConversionJobs = new Map();
   let currentFallbackAttempted = false;
   let usingConvertedPlayback = false;
   let activeConvertedUrl = '';
   let playbackVersion = 0;
+  let conversionStage = '';
 
-  // Converted copies are cached locally so a movie that needed FFmpeg once
-  // can open quickly next time. The original Google Drive file is never changed.
   const CONVERTED_CACHE_DB = 'cloudplayer-converted-cache-v1';
   const CONVERTED_CACHE_VIDEO_STORE = 'videos';
   const CONVERTED_CACHE_META_STORE = 'metadata';
@@ -171,30 +165,21 @@
     try {
       const db = await openConvertedCache();
       const key = convertedCacheKey(movie);
-      const transaction = db.transaction(
-        [CONVERTED_CACHE_VIDEO_STORE, CONVERTED_CACHE_META_STORE],
-        'readwrite'
-      );
-      const done = idbTransactionDone(transaction);
-      const videoRequest = transaction.objectStore(CONVERTED_CACHE_VIDEO_STORE).get(key);
-      let cachedBlob = null;
-      videoRequest.onsuccess = () => {
-        const record = videoRequest.result;
-        if (record?.blob instanceof Blob && record.blob.size) {
-          cachedBlob = record.blob;
-          transaction.objectStore(CONVERTED_CACHE_META_STORE).put({
-            key,
-            size: record.blob.size,
-            lastUsed: Date.now(),
-            title: movie.title || 'CloudPlayer video'
-          });
-        }
-      };
-      videoRequest.onerror = () => {
-        try { transaction.abort(); } catch (_) { /* already finished */ }
-      };
-      await done;
-      return cachedBlob;
+      const readTx = db.transaction(CONVERTED_CACHE_VIDEO_STORE, 'readonly');
+      const record = await idbRequestResult(readTx.objectStore(CONVERTED_CACHE_VIDEO_STORE).get(key));
+      await idbTransactionDone(readTx);
+
+      if (!(record?.blob instanceof Blob) || !record.blob.size) return null;
+
+      const metaTx = db.transaction(CONVERTED_CACHE_META_STORE, 'readwrite');
+      metaTx.objectStore(CONVERTED_CACHE_META_STORE).put({
+        key,
+        size: record.blob.size,
+        lastUsed: Date.now(),
+        title: movie.title || 'CloudPlayer video'
+      });
+      await idbTransactionDone(metaTx).catch(() => {});
+      return record.blob;
     } catch (error) {
       console.warn('CloudPlayer local converted-video cache could not be read:', error);
       return null;
@@ -203,11 +188,10 @@
 
   async function trimConvertedVideoCache(db, targetBytes = MAX_CONVERTED_CACHE_BYTES) {
     const readTransaction = db.transaction(CONVERTED_CACHE_META_STORE, 'readonly');
-    const readDone = idbTransactionDone(readTransaction);
     const records = await idbRequestResult(
       readTransaction.objectStore(CONVERTED_CACHE_META_STORE).getAll()
     );
-    await readDone;
+    await idbTransactionDone(readTransaction);
 
     let totalBytes = records.reduce((sum, item) => sum + (Number(item.size) || 0), 0);
     if (totalBytes <= targetBytes) return;
@@ -225,65 +209,61 @@
       [CONVERTED_CACHE_VIDEO_STORE, CONVERTED_CACHE_META_STORE],
       'readwrite'
     );
-    const deleteDone = idbTransactionDone(deleteTransaction);
     const videos = deleteTransaction.objectStore(CONVERTED_CACHE_VIDEO_STORE);
     const metadata = deleteTransaction.objectStore(CONVERTED_CACHE_META_STORE);
     removeKeys.forEach(key => {
       videos.delete(key);
       metadata.delete(key);
     });
-    await deleteDone;
+    await idbTransactionDone(deleteTransaction);
   }
 
   async function saveConvertedVideoToCache(movie, blob) {
     if (!(blob instanceof Blob) || !blob.size || blob.size > MAX_CACHED_VIDEO_BYTES) {
-      return false;
+      return { saved: false, reason: 'size-limit' };
     }
-
-    const db = await openConvertedCache();
-    const key = convertedCacheKey(movie);
-    const record = {
-      key,
-      blob,
-      size: blob.size,
-      lastUsed: Date.now(),
-      title: movie.title || 'CloudPlayer video'
-    };
 
     try {
-      const transaction = db.transaction(
-        [CONVERTED_CACHE_VIDEO_STORE, CONVERTED_CACHE_META_STORE],
-        'readwrite'
-      );
-      const done = idbTransactionDone(transaction);
-      transaction.objectStore(CONVERTED_CACHE_VIDEO_STORE).put({ key, blob });
-      transaction.objectStore(CONVERTED_CACHE_META_STORE).put({
-        key, size: blob.size, lastUsed: record.lastUsed, title: record.title
+      const db = await openConvertedCache();
+      const key = convertedCacheKey(movie);
+      const lastUsed = Date.now();
+      const title = movie.title || 'CloudPlayer video';
+
+      try {
+        const transaction = db.transaction(
+          [CONVERTED_CACHE_VIDEO_STORE, CONVERTED_CACHE_META_STORE],
+          'readwrite'
+        );
+        transaction.objectStore(CONVERTED_CACHE_VIDEO_STORE).put({ key, blob });
+        transaction.objectStore(CONVERTED_CACHE_META_STORE).put({
+          key, size: blob.size, lastUsed, title
+        });
+        await idbTransactionDone(transaction);
+      } catch (error) {
+        const quotaExceeded =
+          error?.name === 'QuotaExceededError' || /quota|storage full/i.test(describeError(error));
+        if (!quotaExceeded) throw error;
+
+        await trimConvertedVideoCache(db, 0).catch(() => {});
+        const retry = db.transaction(
+          [CONVERTED_CACHE_VIDEO_STORE, CONVERTED_CACHE_META_STORE],
+          'readwrite'
+        );
+        retry.objectStore(CONVERTED_CACHE_VIDEO_STORE).put({ key, blob });
+        retry.objectStore(CONVERTED_CACHE_META_STORE).put({
+          key, size: blob.size, lastUsed, title
+        });
+        await idbTransactionDone(retry);
+      }
+
+      await trimConvertedVideoCache(db).catch(error => {
+        console.warn('CloudPlayer cache cleanup could not finish:', error);
       });
-      await done;
+      return { saved: true };
     } catch (error) {
-      const quotaExceeded =
-        error?.name === 'QuotaExceededError' || /quota|storage full/i.test(describeError(error));
-      if (!quotaExceeded) throw error;
-
-      // Free older cached copies and retry once if browser quota was reached.
-      await trimConvertedVideoCache(db, 0).catch(() => {});
-      const retry = db.transaction(
-        [CONVERTED_CACHE_VIDEO_STORE, CONVERTED_CACHE_META_STORE],
-        'readwrite'
-      );
-      const retryDone = idbTransactionDone(retry);
-      retry.objectStore(CONVERTED_CACHE_VIDEO_STORE).put({ key, blob });
-      retry.objectStore(CONVERTED_CACHE_META_STORE).put({
-        key, size: blob.size, lastUsed: record.lastUsed, title: record.title
-      });
-      await retryDone;
+      console.warn('CloudPlayer could not cache the converted video:', error);
+      return { saved: false, reason: describeError(error) };
     }
-
-    await trimConvertedVideoCache(db).catch(error => {
-      console.warn('CloudPlayer cache cleanup could not finish:', error);
-    });
-    return true;
   }
 
   function movieKey(movie) {
@@ -450,8 +430,9 @@
     requestAnimationFrame(attachTilt);
   }
 
-  function showLoading(show, message = 'Loading video…') {
-    $('loadingText').textContent = message;
+  function showLoading(show, message = 'Loading video…', stage = '') {
+    conversionStage = stage;
+    $('loadingText').textContent = stage ? `[${stage}] ${message}` : message;
     $('videoLoading').style.display = show ? 'grid' : 'none';
   }
 
@@ -481,7 +462,7 @@
     $('driveConfigStatus').style.color = ok ? '#8bd6a1' : '#ffb36b';
 
     $('driveHelp').textContent = ok
-      ? 'Connect Google Drive, then browse My Drive or Shared with me using the built-in folder browser. Select a folder (or My Drive itself if your videos are stored at the top level). CloudPlayer supports MP4, MKV, MOV, WebM, AVI and M4V. It tries native browser playback first, then uses FFmpeg WebAssembly in your browser to convert unsupported codecs to H.264/AAC MP4. Large-file conversion can be slow and use substantial memory. No Google Picker API key is required by this version.'
+      ? 'Connect Google Drive, then browse My Drive or Shared with me using the built-in folder browser. CloudPlayer streams directly first, attempts lossless remuxing before re-encoding, and caches converted copies locally when space allows.'
       : 'Before signing in, add your Google OAuth Web Client ID and at least one authorised Gmail address in config.js. Never add an OAuth Client Secret.';
 
     return ok;
@@ -547,7 +528,7 @@
       response = await fetch(url, { mode: 'cors', cache: 'no-cache' });
     } catch (error) {
       throw new Error(
-        `Could not reach the FFmpeg asset CDN. Check your connection or CDN access. ${describeError(error)}`.trim()
+        `Could not reach the FFmpeg asset CDN. ${describeError(error)}`.trim()
       );
     }
 
@@ -575,7 +556,7 @@
     if (ffmpegLoadPromise) return ffmpegLoadPromise;
 
     ffmpegLoadPromise = (async () => {
-      showLoading(true, 'Loading browser video compatibility engine…');
+      showLoading(true, 'Loading browser video compatibility engine…', 'FFmpeg');
 
       await loadExternalScript(
         `${FFMPEG_PACKAGE_BASE}/ffmpeg.min.js`,
@@ -583,8 +564,6 @@
         'data-cloudplayer-ffmpeg'
       );
 
-      // FFmpeg's worker is a module worker. It dynamically imports coreURL,
-      // so the core must be the ESM build with a default export.
       const [coreURL, wasmURL, classWorkerURL] = await Promise.all([
         fetchAsBlobURL(`${FFMPEG_CORE_BASE}/ffmpeg-core.js`, 'text/javascript'),
         fetchAsBlobURL(`${FFMPEG_CORE_BASE}/ffmpeg-core.wasm`, 'application/wasm'),
@@ -600,9 +579,9 @@
       });
 
       engine.on('progress', ({ progress }) => {
-        if (!compatibilityBusy || !Number.isFinite(progress)) return;
+        if (!Number.isFinite(progress)) return;
         const percent = Math.max(0, Math.min(100, Math.round(progress * 100)));
-        showLoading(true, `Converting video for browser playback… ${percent}%`);
+        showLoading(true, `Converting video for browser playback… ${percent}%`, 'Conversion');
       });
 
       await engine.load({ coreURL, wasmURL, classWorkerURL });
@@ -612,18 +591,16 @@
     })().catch(error => {
       ffmpegLoadPromise = null;
       ffmpegInstance = null;
-      const detail = describeError(error);
-      console.error('CloudPlayer FFmpeg initialisation failed:', error);
       throw new Error(
-        `The compatibility engine could not start: ${detail || 'Unknown FFmpeg initialisation error.'}`
+        `The compatibility engine could not start: ${describeError(error)}`
       );
     });
 
     return ffmpegLoadPromise;
   }
 
-  async function getMovieFileForConversion(movie) {
-    showLoading(true, 'Downloading video from Google Drive for compatibility conversion…');
+  async function getMovieFileForConversion(movie, requestedVersion) {
+    showLoading(true, 'Downloading source media for compatibility check…', 'Download');
 
     let response;
     try {
@@ -633,23 +610,36 @@
     }
 
     if (!response.ok) {
-      let detail = '';
-      try {
-        detail = (await response.clone().text()).slice(0, 180);
-      } catch (_) { /* Ignore body read failures. */ }
-      throw new Error(`Movie download returned HTTP ${response.status}. ${detail}`);
+      throw new Error(`Movie download returned HTTP ${response.status}.`);
     }
 
-    const contentType = (response.headers.get('content-type') || movie.mimeType || '').toLowerCase();
-    const blob = await response.blob();
+    const total = Number(response.headers.get('content-length') || 0);
+    const reader = response.body?.getReader();
+    const chunks = [];
+    let received = 0;
+
+    if (reader) {
+      while (true) {
+        if (requestedVersion !== playbackVersion) {
+          throw new Error('Playback switched to another file.');
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.byteLength;
+        if (total > 0) {
+          const pct = Math.min(100, Math.round((received / total) * 100));
+          showLoading(true, `Downloading source media… ${pct}%`, 'Download');
+        }
+      }
+    }
+
+    const blob = new Blob(chunks, {
+      type: response.headers.get('content-type') || movie.mimeType || 'application/octet-stream'
+    });
 
     if (!blob.size) {
       throw new Error('Google Drive returned an empty video file.');
-    }
-
-    if (/text\/html|application\/json/.test(contentType)) {
-      const detail = (await blob.slice(0, 180).text()).replace(/\s+/g, ' ');
-      throw new Error(`Google Drive returned a web page instead of video data. ${detail}`);
     }
 
     const sizeMiB = blob.size / (1024 * 1024);
@@ -663,21 +653,16 @@
     }
 
     if (blob.size > 1800 * 1024 * 1024) {
-      throw new Error(
-        'This file is larger than 1.8 GB. Browser conversion may exceed WebAssembly/browser memory limits.'
-      );
+      throw new Error('This file is larger than 1.8 GB and exceeds browser memory limits.');
     }
 
     const originalName = String(movie.name || movie.title || 'cloudplayer-video')
       .replace(/[^a-zA-Z0-9._-]/g, '_');
-
     const inputName = /\.[a-z0-9]{2,5}$/i.test(originalName)
       ? originalName
       : `${originalName}.${fileExtension(movie.name || movie.title) || 'video'}`;
 
-    return new File([blob], inputName, {
-      type: contentType || blob.type || 'application/octet-stream'
-    });
+    return new File([blob], inputName, { type: blob.type });
   }
 
   async function openConvertedBlob(movie, convertedBlob, requestedVersion, fromCache = false) {
@@ -703,105 +688,121 @@
 
     video.src = activeConvertedUrl;
     video.load();
-    showLoading(true, fromCache ? 'Opening saved compatible copy…' : 'Converted successfully. Opening video…');
+    showLoading(
+      true,
+      fromCache ? 'Opening saved compatible copy…' : 'Opening compatible stream…',
+      'Playback'
+    );
 
     try {
       await video.play();
     } catch (_) {
       if (requestedVersion === playbackVersion) {
         showLoading(false);
-        toast(fromCache ? 'Saved copy is ready. Press Play to start.' : 'Video converted. Press Play to start.');
+        toast('Compatible copy is ready. Press Play to start.');
+      }
+    }
+  }
+
+  async function runConversionJob(movie, requestedVersion) {
+    const inputFile = await getMovieFileForConversion(movie, requestedVersion);
+    if (requestedVersion !== playbackVersion) return null;
+
+    const engine = await ensureFFmpeg();
+    if (requestedVersion !== playbackVersion) return null;
+
+    await engine.createDir('/input').catch(() => {});
+    await engine.createDir('/output').catch(() => {});
+    const inputPath = `/input/${inputFile.name}`;
+    const remuxPath = `/output/remux-${Date.now()}.mp4`;
+    const transcodePath = `/output/out-${Date.now()}.mp4`;
+    let mounted = false;
+
+    try {
+      try {
+        await engine.mount('WORKERFS', { files: [inputFile] }, '/input');
+        mounted = true;
+      } catch (_) {
+        await engine.writeFile(inputPath, new Uint8Array(await inputFile.arrayBuffer()));
+      }
+
+      // 1. Try lossless remux (-c copy) first
+      showLoading(true, 'Testing lossless remux (-c copy)…', 'Remux');
+      const remuxExit = await engine.exec([
+        '-hide_banner', '-y', '-i', inputPath,
+        '-c', 'copy', '-movflags', '+faststart', remuxPath
+      ]);
+
+      let outputPath = remuxPath;
+      if (remuxExit !== 0) {
+        // 2. Selective re-encode only when remux fails
+        ffmpegLogTail = [];
+        showLoading(true, 'Converting incompatible stream (H.264/AAC)…', 'Conversion');
+        const transcodeExit = await engine.exec([
+          '-hide_banner', '-y', '-i', inputPath,
+          '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn',
+          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24',
+          '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
+          '-threads', '1', '-movflags', '+faststart', '-f', 'mp4', transcodePath
+        ]);
+        if (transcodeExit !== 0) {
+          throw new Error(`FFmpeg could not convert this file. ${ffmpegLogTail.slice(-4).join(' | ')}`);
+        }
+        outputPath = transcodePath;
+      }
+
+      const output = await engine.readFile(outputPath);
+      if (!output?.byteLength) {
+        throw new Error('Conversion produced an empty file.');
+      }
+
+      const blob = new Blob(
+        [output.buffer.slice(output.byteOffset, output.byteOffset + output.byteLength)],
+        { type: 'video/mp4' }
+      );
+
+      const cacheResult = await saveConvertedVideoToCache(movie, blob);
+      if (!cacheResult.saved && cacheResult.reason !== 'size-limit') {
+        toast('Playing converted file (local cache skipped due to storage limit).');
+      }
+      return blob;
+    } finally {
+      await engine.deleteFile(remuxPath).catch(() => {});
+      await engine.deleteFile(transcodePath).catch(() => {});
+      if (mounted) {
+        await engine.unmount('/input').catch(() => {});
+      } else {
+        await engine.deleteFile(inputPath).catch(() => {});
       }
     }
   }
 
   async function convertForBrowserPlayback(movie, requestedVersion) {
-    if (compatibilityBusy) return;
+    const jobKey = convertedCacheKey(movie);
+    if (activeConversionJobs.has(jobKey)) {
+      showLoading(true, 'Waiting for active compatibility job…', 'Conversion');
+      const sharedBlob = await activeConversionJobs.get(jobKey);
+      if (sharedBlob) await openConvertedBlob(movie, sharedBlob, requestedVersion, false);
+      return;
+    }
 
-    compatibilityBusy = true;
-    ffmpegLogTail = [];
-
-    let engine = null;
-    let mounted = false;
-    let inputPath = '';
-    const outputPath = `/output/cloudplayer-${Date.now()}.mp4`;
+    const jobPromise = runConversionJob(movie, requestedVersion).finally(() => {
+      activeConversionJobs.delete(jobKey);
+    });
+    activeConversionJobs.set(jobKey, jobPromise);
 
     try {
-      const inputFile = await getMovieFileForConversion(movie);
-      if (requestedVersion !== playbackVersion) return;
-
-      engine = await ensureFFmpeg();
-      if (requestedVersion !== playbackVersion) return;
-
-      await engine.createDir('/input').catch(() => {});
-      await engine.createDir('/output').catch(() => {});
-      inputPath = `/input/${inputFile.name}`;
-
-      // WORKERFS avoids copying a large source file into the WASM heap.
-      try {
-        await engine.mount('WORKERFS', { files: [inputFile] }, '/input');
-        mounted = true;
-      } catch (mountError) {
-        console.warn('WORKERFS mount unavailable; using a memory copy:', mountError);
-        await engine.writeFile(inputPath, new Uint8Array(await inputFile.arrayBuffer()));
+      const convertedBlob = await jobPromise;
+      if (convertedBlob && requestedVersion === playbackVersion) {
+        await openConvertedBlob(movie, convertedBlob, requestedVersion, false);
       }
-
-      showLoading(true, 'Preparing compatible H.264/AAC video…');
-
-      const exitCode = await engine.exec([
-        '-hide_banner', '-y', '-i', inputPath,
-        '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
-        '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k',
-        '-threads', '1', '-movflags', '+faststart', '-f', 'mp4', outputPath
-      ]);
-
-      if (requestedVersion !== playbackVersion) return;
-
-      if (exitCode !== 0) {
-        const detail = ffmpegLogTail.slice(-4).join(' | ');
-        throw new Error(`FFmpeg could not convert this file. ${detail}`);
-      }
-
-      showLoading(true, 'Finishing converted video…');
-
-      const output = await engine.readFile(outputPath);
-      if (!output || !output.byteLength) {
-        throw new Error('The conversion completed but produced an empty video.');
-      }
-
-      const outputBytes = output.buffer.slice(
-        output.byteOffset,
-        output.byteOffset + output.byteLength
-      );
-      const convertedBlob = new Blob([outputBytes], { type: 'video/mp4' });
-
-      // Save a local copy in the background. This does not delay playback;
-      // the next time this movie is opened, CloudPlayer can skip FFmpeg.
-      saveConvertedVideoToCache(movie, convertedBlob).catch(error => {
-        console.warn('CloudPlayer could not cache the converted video:', error);
-      });
-
-      await openConvertedBlob(movie, convertedBlob, requestedVersion, false);
     } catch (error) {
       if (requestedVersion === playbackVersion) {
         usingConvertedPlayback = false;
         const message = describeError(error);
-        console.error('CloudPlayer compatibility conversion failed:', error, ffmpegLogTail);
-        showLoading(true, `Could not play this video: ${message}`);
+        showLoading(true, `Could not play this video: ${message}`, 'Error');
         toast(`Compatibility conversion failed: ${message}`);
       }
-    } finally {
-      if (engine) {
-        try { await engine.deleteFile(outputPath); } catch (_) { /* Output may not exist. */ }
-
-        if (mounted) {
-          try { await engine.unmount('/input'); } catch (_) { /* Ignore cleanup failures. */ }
-        } else if (inputPath) {
-          try { await engine.deleteFile(inputPath); } catch (_) { /* Ignore cleanup failures. */ }
-        }
-      }
-      compatibilityBusy = false;
     }
   }
 
@@ -815,7 +816,7 @@
 
   async function setupServiceWorker() {
     if (!('serviceWorker' in navigator)) {
-      throw new Error('This browser does not support Service Workers. Use a current browser over HTTPS.');
+      throw new Error('This browser does not support Service Workers. Use HTTPS.');
     }
 
     const swURL = new URL('./sw.js', document.baseURI);
@@ -842,26 +843,18 @@
       });
     }
 
-    if (!navigator.serviceWorker.controller) {
-      throw new Error(
-        'CloudPlayer streaming is not active yet. Refresh this page once, then sign in again.'
-      );
-    }
-
     sendTokenToWorker();
   }
 
   function sendTokenToWorker() {
-    const worker =
-      navigator.serviceWorker?.controller || serviceWorkerRegistration?.active;
+    const worker = navigator.serviceWorker?.controller || serviceWorkerRegistration?.active;
     if (worker && token && tokenExpiry > Date.now()) {
       worker.postMessage({ type: 'CP_SET_TOKEN', token, expiresAt: tokenExpiry });
     }
   }
 
   function clearWorkerToken() {
-    const worker =
-      navigator.serviceWorker?.controller || serviceWorkerRegistration?.active;
+    const worker = navigator.serviceWorker?.controller || serviceWorkerRegistration?.active;
     worker?.postMessage({ type: 'CP_CLEAR_TOKEN' });
   }
 
@@ -887,9 +880,9 @@
       clearWorkerToken();
       setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
       toast('Google session expired. Reconnect to continue playback.');
-      showLoading(true, 'Google session expired. Reconnect to continue.');
+      showLoading(true, 'Google session expired. Reconnect to continue.', 'Auth');
     } else if (data.type === 'CP_STREAM_ERROR') {
-      showLoading(true, data.message || 'Google Drive streaming error.');
+      showLoading(true, data.message || 'Google Drive streaming error.', 'Stream');
       toast(data.message || 'Google Drive streaming error.');
     }
   });
@@ -901,7 +894,7 @@
     });
 
     if (!response.ok) {
-      throw new Error('Google could not verify the signed-in account. Please try again.');
+      throw new Error('Google could not verify the signed-in account.');
     }
 
     const user = await response.json();
@@ -911,18 +904,12 @@
     );
 
     if (!user.email_verified || !allowed.includes(email)) {
-      try {
-        google.accounts.oauth2.revoke(accessToken, () => {});
-      } catch (_) { /* Best effort revoke. */ }
-
+      try { google.accounts.oauth2.revoke(accessToken, () => {}); } catch (_) {}
       clearSession();
-      $('driveAccountStatus').textContent =
-        'Unauthorised account. Sign in with an authorised Gmail address.';
+      $('driveAccountStatus').textContent = 'Unauthorised account.';
       $('cloudStatus').textContent = '● Unauthorised account';
       $('unauthorisedScreen').hidden = false;
-      throw new Error(
-        'Unauthorised account. This Google email is not on the CloudPlayer allowlist.'
-      );
+      throw new Error('Unauthorised account. This Google email is not on the CloudPlayer allowlist.');
     }
 
     return user.email;
@@ -933,7 +920,7 @@
       sessionStorage.setItem('cp_access_token', token);
       sessionStorage.setItem('cp_token_expiry', String(tokenExpiry));
       sessionStorage.setItem('cp_account_email', accountEmail);
-    } catch (_) { /* In-memory session still works if storage is disabled. */ }
+    } catch (_) {}
   }
 
   function clearSession() {
@@ -949,7 +936,6 @@
 
   async function requestGoogleToken(promptValue = '') {
     await ensureIdentity();
-
     return new Promise((resolve, reject) => {
       tokenClient = google.accounts.oauth2.initTokenClient({
         client_id: CONFIG.CLIENT_ID,
@@ -957,19 +943,13 @@
         include_granted_scopes: true,
         callback: response => {
           if (response.error || !response.access_token) {
-            reject(
-              new Error(
-                response.error_description || response.error || 'Google sign-in was cancelled.'
-              )
-            );
+            reject(new Error(response.error_description || response.error || 'Google sign-in cancelled.'));
             return;
           }
           resolve(response);
         },
-        error_callback: error =>
-          reject(new Error(error?.message || 'Google sign-in could not start.'))
+        error_callback: error => reject(new Error(error?.message || 'Google sign-in failed.'))
       });
-
       tokenClient.requestAccessToken({ prompt: promptValue });
     });
   }
@@ -983,7 +963,6 @@
     try {
       await setupServiceWorker();
       const response = await requestGoogleToken(promptValue);
-
       token = response.access_token;
       tokenExpiry = Date.now() + (Number(response.expires_in) || 3600) * 1000;
       accountEmail = await verifyAccount(token);
@@ -995,17 +974,13 @@
       setDriveStatus(`Connected as ${accountEmail}`, true);
       $('reconnectBanner').classList.remove('show');
       $('playerReconnectBanner')?.classList.remove('show');
-      toast(`Google Drive connected as ${accountEmail}.`);
 
       if (pendingResumeOnReconnect && currentMovie?.driveId) {
         pendingResumeOnReconnect = false;
         await reloadCurrentMovie();
       } else if (folderId) {
         await loadDriveFolder();
-      } else {
-        toast('Choose your Movies folder to load your library.');
       }
-
       return true;
     } catch (error) {
       if (describeError(error).includes('Unauthorised account')) {
@@ -1015,7 +990,6 @@
       } else {
         setDriveStatus(describeError(error), false);
       }
-
       toast(describeError(error) || 'Google sign-in failed.');
       return false;
     }
@@ -1036,512 +1010,22 @@
 
   async function driveApi(url) {
     requireToken();
-
     const response = await fetch(url, {
       headers: { Authorization: `Bearer ${token}` },
       cache: 'no-store'
     });
-
     if (response.status === 401) {
       token = '';
       tokenExpiry = 0;
       driveConnected = false;
-      sessionStorage.removeItem('cp_access_token');
-      sessionStorage.removeItem('cp_token_expiry');
       clearWorkerToken();
       setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
       throw new Error('Google session expired. Reconnect to continue.');
     }
-
     if (!response.ok) {
-      let detail = '';
-      try {
-        const body = await response.json();
-        detail = body.error?.message || body.error || '';
-      } catch (_) { /* No JSON body. */ }
-
-      throw new Error(
-        detail ||
-          `Google Drive API returned ${response.status}. Check folder access and API configuration.`
-      );
+      throw new Error(`Google Drive API returned ${response.status}.`);
     }
-
     return response.json();
-  }
-
-  function escapeDriveQuery(value) {
-    return String(value || '')
-      .replace(/\\/g, '\\\\')
-      .replace(/'/g, "\\'");
-  }
-
-  async function listDriveChildren(parentId, sharedWithMe = false) {
-    const allFiles = [];
-    let pageToken = '';
-
-    do {
-      const params = new URLSearchParams({
-        q: sharedWithMe
-          ? 'sharedWithMe = true and trashed = false'
-          : `'${escapeDriveQuery(parentId)}' in parents and trashed = false`,
-        pageSize: '1000',
-        orderBy: 'folder,name',
-        fields:
-          'nextPageToken,files(id,name,mimeType,modifiedTime,size,parents,driveId,shortcutDetails(targetId,targetMimeType))',
-        corpora: 'user',
-        spaces: 'drive',
-        includeItemsFromAllDrives: 'true',
-        supportsAllDrives: 'true'
-      });
-
-      if (pageToken) params.set('pageToken', pageToken);
-
-      const result = await driveApi(
-        `https://www.googleapis.com/drive/v3/files?${params.toString()}`
-      );
-
-      allFiles.push(...(result.files || []));
-      pageToken = result.nextPageToken || '';
-    } while (pageToken);
-
-    return allFiles;
-  }
-
-  function isVideoFile(file) {
-    return Boolean(file && VIDEO_EXTENSIONS.has(fileExtension(file.name)));
-  }
-
-  function openFolderPicker() {
-    requireToken();
-
-    return new Promise((resolve, reject) => {
-      let finished = false;
-      let mode = 'myDrive';
-      let stack = [{ id: 'root', name: 'My Drive' }];
-      let visibleItems = [];
-      let loadVersion = 0;
-      let searchValue = '';
-
-      const overlay = document.createElement('div');
-      overlay.setAttribute('role', 'presentation');
-      overlay.style.cssText =
-        'position:fixed;inset:0;z-index:10000;display:grid;place-items:center;padding:18px;background:rgba(0,0,0,.72);backdrop-filter:blur(7px);';
-
-      const panel = document.createElement('section');
-      panel.setAttribute('role', 'dialog');
-      panel.setAttribute('aria-modal', 'true');
-      panel.setAttribute('aria-label', 'Choose a Google Drive movies folder');
-      panel.style.cssText =
-        'width:min(760px,96vw);max-height:min(780px,90vh);display:flex;flex-direction:column;overflow:hidden;background:#171d29;color:#eaf0fb;border:1px solid #344055;border-radius:18px;box-shadow:0 24px 90px rgba(0,0,0,.5);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;';
-
-      const header = document.createElement('div');
-      header.style.cssText =
-        'display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 20px;border-bottom:1px solid #303b4f;';
-
-      const headingWrap = document.createElement('div');
-      const heading = document.createElement('strong');
-      heading.textContent = 'Choose your CloudPlayer Movies folder';
-      heading.style.cssText = 'display:block;font-size:18px;';
-
-      const subheading = document.createElement('div');
-      subheading.textContent = 'Browse your own Drive folders or items shared with you.';
-      subheading.style.cssText = 'margin-top:4px;color:#aebbd0;font-size:12px;';
-      headingWrap.append(heading, subheading);
-
-      const closeButton = document.createElement('button');
-      closeButton.type = 'button';
-      closeButton.textContent = '×';
-      closeButton.setAttribute('aria-label', 'Close folder browser');
-      closeButton.style.cssText =
-        'width:36px;height:36px;border:1px solid #46546b;border-radius:10px;background:#222c3c;color:#fff;font-size:24px;cursor:pointer;';
-
-      header.append(headingWrap, closeButton);
-
-      const toolbar = document.createElement('div');
-      toolbar.style.cssText =
-        'display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px 20px;border-bottom:1px solid #303b4f;';
-
-      const myDriveTab = document.createElement('button');
-      const sharedTab = document.createElement('button');
-      const backButton = document.createElement('button');
-      const useCurrentButton = document.createElement('button');
-      const search = document.createElement('input');
-
-      function styleToolbarButton(button, primary = false) {
-        button.type = 'button';
-        button.style.cssText = `padding:9px 12px;border:1px solid ${
-          primary ? '#ffad59' : '#46546b'
-        };border-radius:9px;background:${
-          primary ? '#ffad59' : '#222c3c'
-        };color:${primary ? '#17202d' : '#eef3fb'};font-weight:650;cursor:pointer;`;
-      }
-
-      myDriveTab.textContent = 'My Drive';
-      sharedTab.textContent = 'Shared with me';
-      backButton.textContent = '← Back';
-      useCurrentButton.textContent = 'Use this folder';
-      styleToolbarButton(myDriveTab);
-      styleToolbarButton(sharedTab);
-      styleToolbarButton(backButton);
-      styleToolbarButton(useCurrentButton, true);
-
-      search.type = 'search';
-      search.placeholder = 'Filter folders and videos…';
-      search.setAttribute('aria-label', 'Filter folders and videos');
-      search.style.cssText =
-        'flex:1;min-width:180px;padding:9px 11px;border:1px solid #46546b;border-radius:9px;background:#101722;color:#eef3fb;outline:none;';
-
-      toolbar.append(myDriveTab, sharedTab, backButton, useCurrentButton, search);
-
-      const breadcrumb = document.createElement('div');
-      breadcrumb.style.cssText =
-        'padding:10px 20px;color:#b9c5d8;font-size:12px;background:#131a25;border-bottom:1px solid #303b4f;';
-
-      const list = document.createElement('div');
-      list.setAttribute('aria-live', 'polite');
-      list.style.cssText = 'min-height:180px;overflow:auto;padding:10px 14px;';
-
-      const footer = document.createElement('div');
-      footer.style.cssText =
-        'display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 20px;border-top:1px solid #303b4f;color:#aebbd0;font-size:12px;';
-
-      const footerNote = document.createElement('span');
-      footerNote.textContent =
-        'Videos are shown so you can choose their containing folder, even when they are stored directly in My Drive.';
-
-      const cancelButton = document.createElement('button');
-      cancelButton.type = 'button';
-      cancelButton.textContent = 'Cancel';
-      cancelButton.style.cssText =
-        'padding:9px 14px;border:1px solid #46546b;border-radius:9px;background:#222c3c;color:#eef3fb;cursor:pointer;';
-
-      footer.append(footerNote, cancelButton);
-      panel.append(header, toolbar, breadcrumb, list, footer);
-      overlay.append(panel);
-      document.body.append(overlay);
-
-      function finish(value) {
-        if (finished) return;
-        finished = true;
-        document.removeEventListener('keydown', onKeyDown);
-        overlay.remove();
-        resolve(value);
-      }
-
-      function onKeyDown(event) {
-        if (event.key === 'Escape') finish(null);
-      }
-
-      function makeMessage(message, isError = false) {
-        list.replaceChildren();
-        const node = document.createElement('div');
-        node.textContent = message;
-        node.style.cssText = `padding:28px 12px;text-align:center;color:${
-          isError ? '#ff9d9d' : '#aebbd0'
-        };`;
-        list.append(node);
-      }
-
-      function makeAction(label, onClick, primary = false) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.textContent = label;
-        button.style.cssText = `flex:0 0 auto;padding:8px 11px;border:1px solid ${
-          primary ? '#ffad59' : '#46546b'
-        };border-radius:8px;background:${
-          primary ? '#ffad59' : '#222c3c'
-        };color:${primary ? '#17202d' : '#eef3fb'};font-size:12px;font-weight:650;cursor:pointer;`;
-        button.addEventListener('click', onClick);
-        return button;
-      }
-
-      function renderRows(items) {
-        list.replaceChildren();
-        const query = searchValue.trim().toLowerCase();
-        const filtered = items.filter(
-          item => !query || String(item.name || '').toLowerCase().includes(query)
-        );
-
-        const folderItems = filtered.filter(
-          item => item.mimeType === 'application/vnd.google-apps.folder'
-        );
-        const videoItems = filtered.filter(isVideoFile);
-
-        if (!filtered.length) {
-          makeMessage(
-            query
-              ? 'No folders or videos match this search.'
-              : 'No folders or supported video files were found in this location.'
-          );
-          return;
-        }
-
-        filtered
-          .filter(
-            item =>
-              item.mimeType === 'application/vnd.google-apps.folder' || isVideoFile(item)
-          )
-          .sort((a, b) => {
-            const aFolder = a.mimeType === 'application/vnd.google-apps.folder';
-            const bFolder = b.mimeType === 'application/vnd.google-apps.folder';
-            return aFolder === bFolder
-              ? String(a.name).localeCompare(String(b.name))
-              : aFolder
-                ? -1
-                : 1;
-          })
-          .forEach(item => {
-            const isFolder = item.mimeType === 'application/vnd.google-apps.folder';
-            const row = document.createElement('div');
-            row.style.cssText =
-              'display:flex;align-items:center;gap:10px;padding:11px 9px;border-bottom:1px solid #293447;';
-
-            const icon = document.createElement('span');
-            icon.textContent = isFolder ? '📁' : '🎬';
-            icon.style.cssText = 'width:26px;text-align:center;font-size:18px;';
-
-            const info = document.createElement('div');
-            info.style.cssText = 'min-width:0;flex:1;';
-
-            const name = document.createElement('div');
-            name.textContent = item.name || (isFolder ? 'Untitled folder' : 'Untitled video');
-            name.style.cssText =
-              'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:650;color:#f0f4fb;';
-
-            const meta = document.createElement('div');
-            const size = Number(item.size || 0);
-            meta.textContent = isFolder
-              ? 'Folder · Open to browse'
-              : `Video file${size ? ` · ${formatBytes(size)}` : ''}`;
-            meta.style.cssText = 'margin-top:2px;color:#99a8bd;font-size:11px;';
-
-            info.append(name, meta);
-            row.append(icon, info);
-
-            if (isFolder) {
-              row.append(
-                makeAction('Open', () => {
-                  stack.push({ id: item.id, name: item.name || 'Folder' });
-                  loadItems();
-                })
-              );
-              row.append(
-                makeAction(
-                  'Select',
-                  () => finish({ id: item.id, name: item.name || 'Movies' }),
-                  true
-                )
-              );
-            } else {
-              const parentId = Array.isArray(item.parents) ? item.parents[0] : '';
-              row.append(
-                makeAction(
-                  parentId ? 'Use containing folder' : 'No parent folder',
-                  async () => {
-                    if (!parentId) return;
-                    try {
-                      const parent =
-                        parentId === 'root'
-                          ? {
-                              id: 'root',
-                              name: 'My Drive',
-                              mimeType: 'application/vnd.google-apps.folder'
-                            }
-                          : await driveApi(
-                              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-                                parentId
-                              )}?fields=id,name,mimeType`
-                            );
-
-                      if (parent.mimeType !== 'application/vnd.google-apps.folder') {
-                        throw new Error('The video parent is not an accessible folder.');
-                      }
-
-                      finish({ id: parent.id, name: parent.name || 'Movies' });
-                    } catch (error) {
-                      makeMessage(
-                        describeError(error) || 'Could not open the video containing folder.',
-                        true
-                      );
-                    }
-                  },
-                  true
-                )
-              );
-            }
-
-            list.append(row);
-          });
-
-        if (!folderItems.length && !videoItems.length) {
-          makeMessage(
-            'No folders or supported video files were found in this location.'
-          );
-        }
-      }
-
-      async function loadItems() {
-        if (finished) return;
-        const thisLoad = ++loadVersion;
-        list.replaceChildren();
-        makeMessage('Loading your Google Drive folders and videos…');
-
-        const atSharedRoot = mode === 'shared' && stack.length === 0;
-        const current = atSharedRoot ? null : stack[stack.length - 1];
-
-        breadcrumb.textContent = atSharedRoot
-          ? 'Shared with me'
-          : `${mode === 'shared' ? 'Shared with me  /  ' : ''}${stack
-              .map(item => item.name)
-              .join('  /  ')}`;
-
-        backButton.disabled =
-          atSharedRoot ||
-          (mode === 'myDrive' && stack.length <= 1) ||
-          (mode === 'shared' && stack.length === 0);
-        backButton.style.opacity = backButton.disabled ? '.45' : '1';
-
-        useCurrentButton.disabled = atSharedRoot;
-        useCurrentButton.style.opacity = atSharedRoot ? '.45' : '1';
-
-        myDriveTab.style.background = mode === 'myDrive' ? '#31435b' : '#222c3c';
-        sharedTab.style.background = mode === 'shared' ? '#31435b' : '#222c3c';
-
-        try {
-          const items = await listDriveChildren(
-            atSharedRoot ? '' : current.id,
-            atSharedRoot
-          );
-          if (finished || thisLoad !== loadVersion) return;
-          visibleItems = items;
-          renderRows(visibleItems);
-        } catch (error) {
-          if (!finished && thisLoad === loadVersion) {
-            makeMessage(
-              describeError(error) || 'Could not read this Google Drive location.',
-              true
-            );
-          }
-        }
-      }
-
-      myDriveTab.addEventListener('click', () => {
-        mode = 'myDrive';
-        stack = [{ id: 'root', name: 'My Drive' }];
-        search.value = '';
-        searchValue = '';
-        loadItems();
-      });
-
-      sharedTab.addEventListener('click', () => {
-        mode = 'shared';
-        stack = [];
-        search.value = '';
-        searchValue = '';
-        loadItems();
-      });
-
-      backButton.addEventListener('click', () => {
-        if (mode === 'myDrive' && stack.length > 1) stack.pop();
-        else if (mode === 'shared' && stack.length > 0) stack.pop();
-        loadItems();
-      });
-
-      useCurrentButton.addEventListener('click', () => {
-        if (mode === 'shared' && stack.length === 0) return;
-        const current = stack[stack.length - 1];
-        if (current) finish({ id: current.id, name: current.name || 'Movies' });
-      });
-
-      search.addEventListener('input', () => {
-        searchValue = search.value;
-        renderRows(visibleItems);
-      });
-
-      closeButton.addEventListener('click', () => finish(null));
-      cancelButton.addEventListener('click', () => finish(null));
-      overlay.addEventListener('click', event => {
-        if (event.target === overlay) finish(null);
-      });
-
-      document.addEventListener('keydown', onKeyDown);
-      loadItems();
-      closeButton.focus();
-    });
-  }
-
-  function formatBytes(value) {
-    if (!Number.isFinite(value) || value <= 0) return '';
-    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    let size = value;
-    let index = 0;
-    while (size >= 1024 && index < units.length - 1) {
-      size /= 1024;
-      index++;
-    }
-    return `${size.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
-  }
-
-  async function chooseFolder() {
-    if (!driveConnected) {
-      const ok = await signIn('select_account');
-      if (!ok) return;
-    }
-
-    try {
-      requireToken();
-      const folder = await openFolderPicker();
-      if (!folder) return;
-
-      folderId = folder.id;
-      folderStack = [{ id: folder.id, name: folder.name }];
-      localStorage.setItem('cp_folder_id', folderId);
-      writeJSON('cp_folder_stack', folderStack);
-      $('selectedFolderLabel').textContent = `Movies folder: ${folder.name}`;
-
-      await loadDriveFolder();
-      setPage('movies');
-      toast(`Selected folder: ${folder.name}`);
-    } catch (error) {
-      toast(describeError(error));
-    }
-  }
-
-  function currentFolder() {
-    return (
-      folderStack[folderStack.length - 1] ||
-      (folderId ? { id: folderId, name: 'Movies' } : null)
-    );
-  }
-
-  async function listFolder(folder) {
-    const allFiles = [];
-    let pageToken = '';
-
-    do {
-      const params = new URLSearchParams({
-        q: `'${folder.id.replace(/'/g, "\\'")}' in parents and trashed = false`,
-        pageSize: '1000',
-        orderBy: 'folder,name',
-        fields:
-          'nextPageToken,files(id,name,mimeType,modifiedTime,size,parents,driveId,capabilities(canDownload))',
-        corpora: 'user',
-        spaces: 'drive',
-        includeItemsFromAllDrives: 'true',
-        supportsAllDrives: 'true'
-      });
-
-      if (pageToken) params.set('pageToken', pageToken);
-
-      const result = await driveApi(
-        `https://www.googleapis.com/drive/v3/files?${params.toString()}`
-      );
-
-      allFiles.push(...(result.files || []));
-      pageToken = result.nextPageToken || '';
-    } while (pageToken);
-
-    return allFiles;
   }
 
   function fileExtension(name) {
@@ -1552,23 +1036,25 @@
     return String(name || '').replace(/\.[^.]+$/, '').trim().toLowerCase();
   }
 
+  function isVideoFile(file) {
+    return Boolean(file && VIDEO_EXTENSIONS.has(fileExtension(file.name)));
+  }
+
+  function currentFolder() {
+    return folderStack[folderStack.length - 1] || (folderId ? { id: folderId, name: 'Movies' } : null);
+  }
+
   function renderFolderBrowser() {
     const current = currentFolder();
     const names = folderStack.map(item => item.name || 'Folder');
-
-    $('folderCrumb').textContent = current
-      ? `Drive / ${names.join(' / ')}`
-      : 'Choose a Google Drive folder in Settings';
-
+    $('folderCrumb').textContent = current ? `Drive / ${names.join(' / ')}` : 'Choose a Google Drive folder in Settings';
     $('selectedFolderLabel').textContent = current
       ? `Movies folder: ${names[0]}${names.length > 1 ? ` / ${names.slice(1).join(' / ')}` : ''}`
       : 'No Movies folder selected';
-
     $('folderUp').disabled = folderStack.length <= 1;
 
     const root = $('folderList');
     root.replaceChildren();
-
     childFolders.forEach(folder => {
       const button = document.createElement('button');
       button.className = 'folder-chip';
@@ -1577,10 +1063,7 @@
       button.addEventListener('click', () => enterFolder(folder));
       root.appendChild(button);
     });
-
-    $('folderHint').textContent = childFolders.length
-      ? 'Open a subfolder to browse its videos.'
-      : 'No subfolders in this location.';
+    $('folderHint').textContent = childFolders.length ? 'Open a subfolder to browse its videos.' : 'No subfolders in this location.';
   }
 
   async function enterFolder(folder) {
@@ -1596,28 +1079,33 @@
     await loadDriveFolder();
   }
 
+  async function listFolder(folder) {
+    const allFiles = [];
+    let pageToken = '';
+    do {
+      const params = new URLSearchParams({
+        q: `'${folder.id.replace(/'/g, "\\'")}' in parents and trashed = false`,
+        pageSize: '1000',
+        orderBy: 'folder,name',
+        fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,size,parents,driveId)',
+        corpora: 'user',
+        spaces: 'drive',
+        includeItemsFromAllDrives: 'true',
+        supportsAllDrives: 'true'
+      });
+      if (pageToken) params.set('pageToken', pageToken);
+      const result = await driveApi(`https://www.googleapis.com/drive/v3/files?${params.toString()}`);
+      allFiles.push(...(result.files || []));
+      pageToken = result.nextPageToken || '';
+    } while (pageToken);
+    return allFiles;
+  }
+
   async function loadDriveFolder() {
     if (!driveConnected) return;
     requireToken();
-
     const folder = currentFolder();
-    if (!folder) {
-      $('folderCrumb').textContent = 'Choose a Google Drive folder in Settings';
-      return;
-    }
-
-    if (folder.id !== 'root' && (!folder.name || folder.name === 'Movies')) {
-      try {
-        const metadata = await driveApi(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-            folder.id
-          )}?fields=id,name,mimeType`
-        );
-        folder.name = metadata.name || folder.name || 'Movies';
-        folderStack[folderStack.length - 1] = folder;
-        writeJSON('cp_folder_stack', folderStack);
-      } catch (_) { /* The list request below will provide the actionable error if access is missing. */ }
-    }
+    if (!folder) return;
 
     showLibrarySkeleton();
     $('cloudStatus').textContent = '● Loading Drive';
@@ -1625,19 +1113,14 @@
     try {
       const raw = await listFolder(folder);
       folderFiles = raw;
-
       childFolders = raw
         .filter(file => file.mimeType === 'application/vnd.google-apps.folder')
         .map(file => ({ id: file.id, name: file.name }))
         .sort((a, b) => a.name.localeCompare(b.name));
 
       const videos = raw.filter(isVideoFile);
-      const subtitles = raw.filter(file =>
-        SUBTITLE_EXTENSIONS.has(fileExtension(file.name))
-      );
-      const subtitleByName = new Map(
-        subtitles.map(file => [baseName(file.name), file])
-      );
+      const subtitles = raw.filter(file => SUBTITLE_EXTENSIONS.has(fileExtension(file.name)));
+      const subtitleByName = new Map(subtitles.map(file => [baseName(file.name), file]));
 
       const driveMovies = videos.map(file => {
         const subtitle = subtitleByName.get(baseName(file.name));
@@ -1646,9 +1129,7 @@
           name: file.name,
           driveId: file.id,
           url: new URL(`./stream/${encodeURIComponent(file.id)}`, document.baseURI).href,
-          subtitle: subtitle
-            ? new URL(`./stream/${encodeURIComponent(subtitle.id)}`, document.baseURI).href
-            : null,
+          subtitle: subtitle ? new URL(`./stream/${encodeURIComponent(subtitle.id)}`, document.baseURI).href : null,
           subtitleId: subtitle?.id || null,
           source: 'Google Drive',
           created: Date.parse(file.modifiedTime || '') || 0,
@@ -1658,28 +1139,16 @@
         };
       });
 
-      const manual = manualMovies.map(movie => ({
-        ...movie,
-        source: 'Manual',
-        created: movie.created || 0
-      }));
-
+      const manual = manualMovies.map(movie => ({ ...movie, source: 'Manual', created: movie.created || 0 }));
       const merged = new Map();
-      [...driveMovies, ...manual].forEach(movie =>
-        merged.set(movieKey(movie), movie)
-      );
-
+      [...driveMovies, ...manual].forEach(movie => merged.set(movieKey(movie), movie));
       movies = [...merged.values()];
+
       renderFolderBrowser();
       render();
-
       $('cloudStatus').textContent = `● ${videos.length} Drive movies`;
-      setDriveStatus(
-        `Connected as ${accountEmail} · ${videos.length} movie(s) found`,
-        true
-      );
+      setDriveStatus(`Connected as ${accountEmail} · ${videos.length} movie(s) found`, true);
     } catch (error) {
-      console.error('Drive folder loading failed:', error);
       renderFolderBrowser();
       movies = manualMovies.map(movie => ({ ...movie, source: 'Manual' }));
       render();
@@ -1689,11 +1158,7 @@
   }
 
   function loadManualOnly() {
-    movies = manualMovies.map(movie => ({
-      ...movie,
-      source: 'Manual',
-      created: movie.created || 0
-    }));
+    movies = manualMovies.map(movie => ({ ...movie, source: 'Manual', created: movie.created || 0 }));
     render();
   }
 
@@ -1708,14 +1173,10 @@
       $('playingTitle').textContent = 'No movie selected';
       $('playingMeta').textContent = 'Choose a movie from Home or Movies.';
     }
-
     const oldToken = token;
     if (oldToken && window.google?.accounts?.oauth2?.revoke) {
-      try {
-        google.accounts.oauth2.revoke(oldToken, () => {});
-      } catch (_) { /* Best effort. */ }
+      try { google.accounts.oauth2.revoke(oldToken, () => {}); } catch (_) {}
     }
-
     clearSession();
     folderFiles = [];
     childFolders = [];
@@ -1729,17 +1190,12 @@
   async function restoreSession() {
     const savedToken = sessionStorage.getItem('cp_access_token') || '';
     const expiry = Number(sessionStorage.getItem('cp_token_expiry') || 0);
-
     if (!savedToken || expiry <= Date.now() + 15000) {
       clearSession();
       loadManualOnly();
-      setDriveStatus(
-        'Not connected. Sign in with Google to load your Drive movies.',
-        false
-      );
+      setDriveStatus('Not connected. Sign in with Google to load your Drive movies.', false);
       return;
     }
-
     try {
       await setupServiceWorker();
       token = savedToken;
@@ -1748,20 +1204,15 @@
       driveConnected = true;
       sendTokenToWorker();
       setDriveStatus(`Connected as ${accountEmail}`, true);
-
       if (folderId) await loadDriveFolder();
       else loadManualOnly();
     } catch (error) {
       clearSession();
       loadManualOnly();
-      setDriveStatus(
-        describeError(error) || 'Session expired. Reconnect Google Drive.',
-        false
-      );
+      setDriveStatus(describeError(error) || 'Session expired. Reconnect Google Drive.', false);
     }
   }
 
-  // Aspect ratio choices: source shape is preserved by default.
   const ASPECT_MODES = {
     original: { ratio: null, fit: 'contain', label: 'Original' },
     '16:9': { ratio: '16 / 9', fit: 'cover', label: '16:9' },
@@ -1773,24 +1224,15 @@
   function applyAspectRatio(mode, notify = false) {
     const chosen = ASPECT_MODES[mode] ? mode : 'original';
     const settings = ASPECT_MODES[chosen];
-
     $('videoBox').style.aspectRatio =
       chosen === 'original' && video.videoWidth && video.videoHeight
         ? `${video.videoWidth} / ${video.videoHeight}`
         : settings.ratio || '16 / 9';
-
     video.style.objectFit = settings.fit;
     $('aspectRatio').value = chosen;
     localStorage.setItem('cp_aspect_ratio', chosen);
-
     if (notify) {
-      toast(
-        chosen === 'original'
-          ? 'Original movie aspect ratio'
-          : chosen === 'stretch'
-            ? 'Video stretched to fill the frame'
-            : `${settings.label} framing applied`
-      );
+      toast(chosen === 'original' ? 'Original movie aspect ratio' : `${settings.label} framing applied`);
     }
   }
 
@@ -1800,7 +1242,6 @@
     playbackVersion += 1;
     currentFallbackAttempted = false;
     usingConvertedPlayback = false;
-
     if (activeConvertedUrl) {
       URL.revokeObjectURL(activeConvertedUrl);
       activeConvertedUrl = '';
@@ -1824,12 +1265,7 @@
     $('playingMeta').textContent = `${movie.source || 'Movie'} • CloudPlayer`;
     updateHeart();
 
-    showLoading(true);
-    video.pause();
-    video.removeAttribute('src');
     video.querySelectorAll('track').forEach(track => track.remove());
-    video.load();
-
     if (movie.subtitle) {
       const track = document.createElement('track');
       track.kind = 'subtitles';
@@ -1847,19 +1283,9 @@
 
     const thisPlayback = playbackVersion;
 
-    // A movie converted before can be opened from IndexedDB without
-    // downloading and converting the original file again.
-    showLoading(true, 'Checking for a saved compatible copy…');
-    const cachedBlob = await getCachedConvertedVideo(movie);
-    if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
-
-    if (cachedBlob) {
-      currentFallbackAttempted = true;
-      await openConvertedBlob(movie, cachedBlob, thisPlayback, true);
-      render();
-      return;
-    }
-
+    // 1. Start native streaming immediately (no blocking cache lookup first)
+    showLoading(true, 'Connecting to stream…', 'Playback');
+    video.preload = 'metadata';
     video.src = movie.url;
     video.load();
 
@@ -1867,15 +1293,12 @@
       'loadedmetadata',
       () => {
         if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
-
         applyAspectRatio($('aspectRatio').value, false);
-
         const saved = getPosition(movie);
         if (saved > 0 && saved < video.duration - 5) {
           video.currentTime = saved;
           toast(`Resumed at ${fmt(saved)}`);
         }
-
         $('duration').textContent = fmt(video.duration);
         showLoading(false);
       },
@@ -1885,7 +1308,14 @@
     try {
       await video.play();
     } catch (_) {
-      toast('Press Play to start this video.');
+      // If native stream failed immediately and a cached copy exists, open it
+      const cachedBlob = await getCachedConvertedVideo(movie);
+      if (thisPlayback === playbackVersion && cachedBlob) {
+        currentFallbackAttempted = true;
+        await openConvertedBlob(movie, cachedBlob, thisPlayback, true);
+      } else {
+        showLoading(false);
+      }
     }
 
     render();
@@ -1893,383 +1323,219 @@
 
   async function reloadCurrentMovie() {
     if (!currentMovie?.driveId) return;
-
-    const saved =
-      Number.isFinite(video.currentTime) && video.currentTime > 0
-        ? video.currentTime
-        : getPosition(currentMovie);
-
+    const saved = Number.isFinite(video.currentTime) && video.currentTime > 0
+      ? video.currentTime
+      : getPosition(currentMovie);
     const movie = currentMovie;
-
     video.pause();
     video.src = movie.url;
     video.load();
-
     video.addEventListener(
       'loadedmetadata',
       async () => {
-        if (saved > 0 && saved < video.duration - 2) {
-          video.currentTime = saved;
-        }
+        if (saved > 0 && saved < video.duration - 2) video.currentTime = saved;
         showLoading(false);
-
-        try {
-          await video.play();
-        } catch (_) {
-          toast('Session refreshed. Press Play to resume.');
-        }
+        try { await video.play(); } catch (_) {}
       },
       { once: true }
     );
-
-    showLoading(true, 'Reconnecting to Google Drive…');
+    showLoading(true, 'Reconnecting to Google Drive…', 'Auth');
   }
 
   function updateHeart() {
     const active = currentMovie && isFavourite(currentMovie);
     $('favoriteBtn').classList.toggle('fav', Boolean(active));
     $('favoriteBtn').textContent = active ? '♥' : '♡';
-    $('favoriteBtn').title = active
-      ? 'Remove from favourites'
-      : 'Add to favourites';
   }
 
-  // Player controls and keyboard shortcuts.
   $('playPause').addEventListener('click', () => {
     if (!currentMovie) return toast('Choose a movie first.');
-    if (video.paused) {
-      video.play().catch(() => toast('Playback could not start.'));
-    } else {
-      video.pause();
-    }
+    video.paused ? video.play().catch(() => toast('Playback could not start.')) : video.pause();
   });
-
-  video.addEventListener('play', () => {
-    $('playPause').textContent = 'Ⅱ';
-  });
-
-  video.addEventListener('pause', () => {
-    $('playPause').textContent = '▶';
-  });
-
-  $('back10').addEventListener('click', () => {
-    video.currentTime = Math.max(0, video.currentTime - 10);
-  });
-
+  video.addEventListener('play', () => { $('playPause').textContent = 'Ⅱ'; });
+  video.addEventListener('pause', () => { $('playPause').textContent = '▶'; });
+  $('back10').addEventListener('click', () => { video.currentTime = Math.max(0, video.currentTime - 10); });
   $('forward10').addEventListener('click', () => {
-    if (Number.isFinite(video.duration)) {
-      video.currentTime = Math.min(video.duration, video.currentTime + 10);
-    }
+    if (Number.isFinite(video.duration)) video.currentTime = Math.min(video.duration, video.currentTime + 10);
   });
-
   video.addEventListener('timeupdate', () => {
     if (video.duration) {
-      $('seek').value = String(
-        Math.round((video.currentTime / video.duration) * 1000)
-      );
+      $('seek').value = String(Math.round((video.currentTime / video.duration) * 1000));
       $('currentTime').textContent = fmt(video.currentTime);
       $('duration').textContent = fmt(video.duration);
     }
     savePosition();
   });
-
   video.addEventListener('loadeddata', () => showLoading(false));
-  video.addEventListener('waiting', () => showLoading(true, 'Buffering…'));
+  video.addEventListener('waiting', () => showLoading(true, 'Buffering…', 'Playback'));
   video.addEventListener('playing', () => showLoading(false));
 
-  video.addEventListener('error', () => {
+  video.addEventListener('error', async () => {
     if (currentMovie?.driveId && (!token || tokenExpiry <= Date.now())) {
       pendingResumeOnReconnect = true;
       setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
       $('reconnectBanner').classList.add('show');
       $('playerReconnectBanner')?.classList.add('show');
-      showLoading(true, 'Google session expired. Reconnect to continue.');
+      showLoading(true, 'Google session expired. Reconnect to continue.', 'Auth');
       return;
     }
 
     const errorCode = video.error?.code || 0;
 
-    if (
-      (errorCode === 3 || errorCode === 4) &&
-      currentMovie &&
-      !usingConvertedPlayback &&
-      !currentFallbackAttempted
-    ) {
+    if ((errorCode === 3 || errorCode === 4) && currentMovie && !usingConvertedPlayback && !currentFallbackAttempted) {
       currentFallbackAttempted = true;
       const version = playbackVersion;
-      showLoading(
-        true,
-        'This file needs compatibility mode. Starting browser conversion…'
-      );
+
+      // Check local cache before downloading/converting
+      const cachedBlob = await getCachedConvertedVideo(currentMovie);
+      if (version === playbackVersion && cachedBlob) {
+        await openConvertedBlob(currentMovie, cachedBlob, version, true);
+        return;
+      }
+
       convertForBrowserPlayback(currentMovie, version);
       return;
     }
 
     const details = video.error?.message ? ` (${video.error.message})` : '';
-    const message = usingConvertedPlayback
-      ? `The converted MP4 could not be decoded by this browser${details}.`
-      : errorCode === 2
-        ? `The video stream could not be downloaded. Check Google Drive access and your connection${details}.`
-        : `Playback failed (media error ${errorCode}). Try another file or use a supported H.264/AAC video${details}.`;
-
-    showLoading(true, message);
+    const message = errorCode === 2
+      ? `Stream interrupted. Check Google Drive access and connection${details}.`
+      : `Playback failed (media error ${errorCode})${details}.`;
+    showLoading(true, message, 'Error');
     toast(message);
   });
 
   $('seek').addEventListener('input', () => {
-    if (video.duration) {
-      video.currentTime = (Number($('seek').value) / 1000) * video.duration;
-    }
+    if (video.duration) video.currentTime = (Number($('seek').value) / 1000) * video.duration;
   });
-
   $('volume').addEventListener('input', () => {
     video.volume = Number($('volume').value);
     video.muted = video.volume === 0;
     updateMute();
   });
-
-  $('mute').addEventListener('click', () => {
-    video.muted = !video.muted;
-    updateMute();
-  });
-
-  function updateMute() {
-    $('mute').textContent = video.muted || video.volume === 0 ? '🔇' : '🔊';
-  }
-
-  $('speed').addEventListener('change', () => {
-    video.playbackRate = Number($('speed').value);
-    toast(`Playback speed ${$('speed').value}x`);
-  });
-
-  $('aspectRatio').addEventListener('change', () =>
-    applyAspectRatio($('aspectRatio').value, true)
-  );
-
+  $('mute').addEventListener('click', () => { video.muted = !video.muted; updateMute(); });
+  function updateMute() { $('mute').textContent = video.muted || video.volume === 0 ? '🔇' : '🔊'; }
+  $('speed').addEventListener('change', () => { video.playbackRate = Number($('speed').value); });
+  $('aspectRatio').addEventListener('change', () => applyAspectRatio($('aspectRatio').value, true));
   applyAspectRatio(localStorage.getItem('cp_aspect_ratio') || 'original');
-
   $('cc').addEventListener('click', () => {
     const tracks = [...video.textTracks];
     if (!tracks.length) return toast('No subtitle file supplied for this movie.');
-
     const showing = tracks.some(track => track.mode === 'showing');
-    tracks.forEach(track => {
-      track.mode = showing ? 'disabled' : 'showing';
-    });
+    tracks.forEach(track => { track.mode = showing ? 'disabled' : 'showing'; });
     $('cc').classList.toggle('selected', !showing);
   });
-
   $('fullscreen').addEventListener('click', () => {
     const box = $('videoBox');
     if (document.fullscreenElement) document.exitFullscreen?.();
     else if (box.requestFullscreen) box.requestFullscreen();
     else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
   });
-
   $('cast').addEventListener('click', async () => {
     if (video.remote?.prompt) {
-      try {
-        await video.remote.prompt();
-        toast('Opening available playback devices…');
-      } catch (error) {
-        toast(
-          error.name === 'NotFoundError'
-            ? 'No compatible cast device found.'
-            : 'Casting could not start in this browser.'
-        );
-      }
-    } else if (video.webkitShowPlaybackTargetPicker) {
-      video.webkitShowPlaybackTargetPicker();
-    } else {
-      toast('Remote playback is not supported by this browser.');
-    }
+      try { await video.remote.prompt(); } catch (_) { toast('Casting could not start.'); }
+    } else toast('Remote playback is not supported by this browser.');
   });
-
-  $('favoriteBtn').addEventListener('click', () =>
-    toggleFavourite(currentMovie)
-  );
-
+  $('favoriteBtn').addEventListener('click', () => toggleFavourite(currentMovie));
   $('backToMovies').addEventListener('click', () => setPage('movies'));
 
-  // Navigation, search, folder browsing and settings controls.
   $('nav').addEventListener('click', event => {
     const button = event.target.closest('button[data-page]');
     if (button) setPage(button.dataset.page);
   });
-
   document.querySelectorAll('[data-goto]').forEach(button =>
     button.addEventListener('click', () => setPage(button.dataset.goto))
   );
-
   $('heroPlay').addEventListener('click', () => setPage('movies'));
   $('movieSearch').addEventListener('input', renderAll);
   $('sortMovies').addEventListener('change', renderAll);
-
   $('menuBtn').addEventListener('click', () => {
     $('sidebar').classList.toggle('open');
     $('backdrop').classList.toggle('show');
   });
-
   $('backdrop').addEventListener('click', () => {
     $('sidebar').classList.remove('open');
     $('backdrop').classList.remove('show');
   });
-
   $('refreshBtn').addEventListener('click', () =>
-    driveConnected
-      ? loadDriveFolder().catch(error => toast(describeError(error)))
-      : signIn('select_account')
+    driveConnected ? loadDriveFolder().catch(e => toast(describeError(e))) : signIn('select_account')
   );
-
   $('connectDrive').addEventListener('click', () => signIn('select_account'));
-  $('switchGoogleAccount').addEventListener('click', () =>
-    signIn('select_account')
-  );
+  $('switchGoogleAccount').addEventListener('click', () => signIn('select_account'));
   $('reconnectDrive').addEventListener('click', () => signIn(''));
   $('playerReconnectDrive')?.addEventListener('click', () => signIn(''));
-  $('selectFolder').addEventListener('click', chooseFolder);
-
   $('refreshDrive').addEventListener('click', () =>
-    driveConnected
-      ? loadDriveFolder().catch(error => toast(describeError(error)))
-      : signIn('')
+    driveConnected ? loadDriveFolder().catch(e => toast(describeError(e))) : signIn('')
   );
-
   $('disconnectDrive').addEventListener('click', signOut);
-  $('folderUp').addEventListener('click', () =>
-    goUpFolder().catch(error => toast(describeError(error)))
-  );
+  $('folderUp').addEventListener('click', () => goUpFolder().catch(e => toast(describeError(e))));
 
   $('searchExpand').addEventListener('click', () => {
     const wrap = $('topSearchWrap');
     const opening = !wrap.classList.contains('expanded');
     wrap.classList.toggle('expanded', opening);
     $('searchExpand').classList.toggle('selected', opening);
-
     if (opening) setTimeout(() => $('globalSearch').focus(), 180);
     else $('globalSearch').value = '';
   });
-
   $('globalSearch').addEventListener('input', () => {
     $('movieSearch').value = $('globalSearch').value;
     renderAll();
-    if (
-      $('globalSearch').value.trim() &&
-      !$('page-movies').classList.contains('active')
-    ) {
-      setPage('movies');
-    }
-  });
-
-  $('addManual').addEventListener('click', () => {
-    const title = $('manualTitle').value.trim();
-    const url = $('manualUrl').value.trim();
-    const subtitle = $('manualVtt').value.trim();
-
-    if (!title || !/^https?:\/\//i.test(url)) {
-      return toast('Enter a title and valid direct video URL.');
-    }
-
-    let linkExtension = '';
-    try {
-      linkExtension = fileExtension(new URL(url).pathname);
-    } catch (_) { /* handled below */ }
-
-    if (!VIDEO_EXTENSIONS.has(linkExtension)) {
-      return toast('Supported formats only: MP4, MKV, MOV, WebM, AVI and M4V.');
-    }
-
-    manualMovies.push({
-      id: `manual-${
-        window.crypto?.randomUUID ? window.crypto.randomUUID() : Date.now()
-      }`,
-      title,
-      url,
-      subtitle: subtitle || null,
-      created: Date.now(),
-      source: 'Manual'
-    });
-
-    writeJSON('cp_manual', manualMovies);
-    $('manualTitle').value = $('manualUrl').value = $('manualVtt').value = '';
-
-    if (driveConnected && currentFolder()) loadDriveFolder();
-    else loadManualOnly();
-
-    toast('Movie added.');
+    if ($('globalSearch').value.trim() && !$('page-movies').classList.contains('active')) setPage('movies');
   });
 
   function renderManual() {
     const root = $('manualList');
     root.replaceChildren();
-
     manualMovies.forEach((movie, index) => {
       const row = document.createElement('div');
-      row.style.cssText =
-        'display:flex;justify-content:space-between;gap:10px;align-items:center;padding:9px 0;border-top:1px solid #383838;font-size:12px';
-
+      row.style.cssText = 'display:flex;justify-content:space-between;gap:10px;align-items:center;padding:9px 0;border-top:1px solid #383838;font-size:12px';
       const title = document.createElement('span');
       title.textContent = movie.title;
-
       const remove = document.createElement('button');
       remove.className = 'cbtn';
       remove.textContent = 'Remove';
       remove.addEventListener('click', () => {
         manualMovies.splice(index, 1);
         writeJSON('cp_manual', manualMovies);
-        if (driveConnected && currentFolder()) loadDriveFolder();
-        else loadManualOnly();
+        driveConnected && currentFolder() ? loadDriveFolder() : loadManualOnly();
       });
-
       row.append(title, remove);
       root.appendChild(row);
     });
   }
 
-  // Clear playback data only after a deliberate press-and-hold.
   const clearButton = $('clearHistory');
   let holdTimer = null;
   let holdComplete = false;
-
   clearButton.addEventListener('pointerdown', () => {
     holdComplete = false;
     clearButton.classList.add('holding');
-
     holdTimer = setTimeout(() => {
       holdComplete = true;
       clearButton.classList.remove('holding');
-      clearButton.classList.add('progressing');
-
       Object.keys(localStorage)
         .filter(key => key.startsWith('cp_pos_') || key === 'cp_history')
         .forEach(key => localStorage.removeItem(key));
-
       render();
       toast('Playback positions and history cleared.');
-      setTimeout(() => clearButton.classList.remove('progressing'), 650);
     }, 1600);
   });
-
   ['pointerup', 'pointerleave', 'pointercancel'].forEach(type =>
     clearButton.addEventListener(type, () => {
       clearTimeout(holdTimer);
       clearButton.classList.remove('holding');
     })
   );
-
   clearButton.addEventListener('click', event => {
     event.preventDefault();
-    if (!holdComplete) {
-      toast('Press and hold for 1.6 seconds to confirm.');
-    }
+    if (!holdComplete) toast('Press and hold for 1.6 seconds to confirm.');
   });
 
-  // Original interface motion effects: animated navigation pill, magnetic buttons and card tilt.
   const navRoot = $('nav');
   const navPill = document.createElement('span');
   navPill.className = 'nav-pill';
   navRoot.prepend(navPill);
-
   function moveNavPill() {
     const active = navRoot.querySelector('button.active');
     if (active) {
@@ -2277,23 +1543,14 @@
       navPill.style.height = `${active.offsetHeight}px`;
     }
   }
-
   window.addEventListener('resize', moveNavPill);
 
   function showLibrarySkeleton() {
-    [
-      'homeContinue',
-      'homeRecent',
-      'homeMovies',
-      'allMovies',
-      'continueGrid',
-      'recentGrid'
-    ].forEach(id => {
+    ['homeContinue', 'homeRecent', 'homeMovies', 'allMovies', 'continueGrid', 'recentGrid'].forEach(id => {
       const root = $(id);
       if (!root) return;
       root.replaceChildren();
-
-      for (let index = 0; index < 4; index++) {
+      for (let i = 0; i < 4; i++) {
         const card = document.createElement('article');
         card.className = 'movie-card skeleton-card';
         card.innerHTML = '<div class="poster"></div><h3>Loading title</h3><p>Loading</p>';
@@ -2304,80 +1561,39 @@
 
   function attachTilt() {
     if (document.body.classList.contains('motion-off')) return;
-
     document.querySelectorAll('.movie-card:not(.skeleton-card)').forEach(card => {
       if (card.dataset.tiltBound) return;
       card.dataset.tiltBound = '1';
-
       card.addEventListener('pointermove', event => {
         if (document.body.classList.contains('motion-off')) return;
         const rect = card.getBoundingClientRect();
         const x = (event.clientY - rect.top) / rect.height - 0.5;
         const y = (event.clientX - rect.left) / rect.width - 0.5;
-        card.style.transform = `perspective(650px) rotateX(${-x * 5}deg) rotateY(${
-          y * 5
-        }deg) translateY(-2px)`;
+        card.style.transform = `perspective(650px) rotateX(${-x * 5}deg) rotateY(${y * 5}deg) translateY(-2px)`;
       });
-
-      card.addEventListener('pointerleave', () => {
-        card.style.transform = '';
-      });
+      card.addEventListener('pointerleave', () => { card.style.transform = ''; });
     });
   }
-
-  function addButtonMotion(button) {
-    button.addEventListener('pointermove', event => {
-      if (document.body.classList.contains('motion-off')) return;
-      const rect = button.getBoundingClientRect();
-      button.style.transform = `translate(${
-        (event.clientX - rect.left - rect.width / 2) * 0.08
-      }px, ${(event.clientY - rect.top - rect.height / 2) * 0.1}px)`;
-    });
-
-    button.addEventListener('pointerleave', () => {
-      button.style.transform = '';
-    });
-
-    button.addEventListener('click', () => {
-      if (document.body.classList.contains('motion-off')) return;
-      button.classList.remove('progressing');
-      void button.offsetWidth;
-      button.classList.add('progressing');
-      setTimeout(() => button.classList.remove('progressing'), 650);
-    });
-  }
-
-  document.querySelectorAll('.primary').forEach(addButtonMotion);
 
   const motionToggle = $('motionToggle');
   motionToggle.checked = localStorage.getItem('cp_motion') !== 'off';
-
   function applyMotion() {
     document.body.classList.toggle('motion-off', !motionToggle.checked);
     localStorage.setItem('cp_motion', motionToggle.checked ? 'on' : 'off');
   }
-
   motionToggle.addEventListener('change', applyMotion);
   applyMotion();
 
   document.addEventListener('keydown', event => {
-    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
-      return;
-    }
-
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
     if (event.code === 'Space' && currentMovie) {
       event.preventDefault();
       video.paused ? video.play() : video.pause();
     }
-
-    if (event.key === 'ArrowLeft' && currentMovie) {
-      video.currentTime = Math.max(0, video.currentTime - 10);
-    }
-
+    if (event.key === 'ArrowLeft' && currentMovie) video.currentTime = Math.max(0, video.currentTime - 10);
     if (event.key === 'ArrowRight' && currentMovie && Number.isFinite(video.duration)) {
       video.currentTime = Math.min(video.duration, video.currentTime + 10);
     }
-
     if (event.key.toLowerCase() === 'f' && currentMovie) $('fullscreen').click();
     if (event.key.toLowerCase() === 'm' && currentMovie) $('mute').click();
   });
@@ -2387,12 +1603,10 @@
     if (activeConvertedUrl) URL.revokeObjectURL(activeConvertedUrl);
     ffmpegResourceUrls.forEach(url => URL.revokeObjectURL(url));
   });
-
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') savePosition();
   });
 
-  // Initial state and configuration status.
   configReady();
   renderFolderBrowser();
   loadManualOnly();
