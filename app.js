@@ -226,27 +226,52 @@
     if (predicate()) return;
     await new Promise((resolve, reject) => {
       let script = document.querySelector(`script[${datasetKey}]`);
+      let settled = false;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) {
+          if (script && !predicate()) script.remove();
+          reject(error);
+        } else resolve();
+      };
+      const timer = setTimeout(() => finish(new Error(`Timed out loading required library: ${src}`)), 20000);
       if (!script) {
         script = document.createElement('script');
         script.src = src;
         script.async = true;
         script.defer = true;
         script.setAttribute(datasetKey, 'true');
-        script.onload = resolve;
-        script.onerror = () => reject(new Error('A required Google library could not be loaded.'));
+        script.addEventListener('load', () => finish(), { once: true });
+        script.addEventListener('error', () => finish(new Error(`Could not load required library: ${src}`)), { once: true });
         document.head.appendChild(script);
+      } else if (predicate()) {
+        finish();
       } else {
-        script.addEventListener('load', resolve, { once: true });
-        script.addEventListener('error', () => reject(new Error('A required Google library could not be loaded.')), { once: true });
+        script.addEventListener('load', () => finish(), { once: true });
+        script.addEventListener('error', () => finish(new Error(`Could not load required library: ${src}`)), { once: true });
       }
     });
-    if (!predicate()) throw new Error('The Google library did not initialise. Check your connection and browser settings.');
+    if (!predicate()) throw new Error(`The required library did not initialise: ${src}`);
   }
 
   async function fetchAsBlobURL(url, mimeType) {
-    const response = await fetch(url, { mode: 'cors', cache: 'force-cache' });
-    if (!response.ok) throw new Error(`Could not download playback engine asset (${response.status}).`);
+    let response;
+    try {
+      response = await fetch(url, { mode: 'cors', cache: 'no-cache' });
+    } catch (error) {
+      throw new Error(`Could not reach the FFmpeg asset CDN. Check your connection or CDN access. ${error?.message || ''}`.trim());
+    }
+    if (!response.ok) {
+      throw new Error(`Could not download FFmpeg asset (${response.status}): ${url}`);
+    }
     const blob = await response.blob();
+    if (!blob.size) throw new Error(`The FFmpeg asset is empty: ${url}`);
+    const head = await blob.slice(0, 160).text().catch(() => '');
+    if (/^\s*(<!doctype html|<html|<head|<body)/i.test(head)) {
+      throw new Error(`The CDN returned an HTML page instead of an FFmpeg file: ${url}`);
+    }
     const objectUrl = URL.createObjectURL(new Blob([blob], { type: mimeType }));
     ffmpegResourceUrls.push(objectUrl);
     return objectUrl;
@@ -292,7 +317,12 @@
       return engine;
     })().catch(error => {
       ffmpegLoadPromise = null;
-      throw new Error(`The compatibility engine could not start: ${error.message}`);
+      ffmpegInstance = null;
+      const detail = error instanceof Error
+        ? error.message
+        : (typeof error === 'string' ? error : (JSON.stringify(error) || String(error)));
+      console.error('CloudPlayer FFmpeg initialisation failed:', error);
+      throw new Error(`The compatibility engine could not start: ${detail || 'Unknown FFmpeg initialisation error.'}`);
     });
 
     return ffmpegLoadPromise;
@@ -407,7 +437,7 @@
     } catch (error) {
       if (requestedVersion === playbackVersion) {
         usingConvertedPlayback = false;
-        const message = error.message || 'Unknown conversion error.';
+        const message = error instanceof Error ? error.message : (String(error || 'Unknown conversion error.')); 
         console.error('CloudPlayer compatibility conversion failed:', error, ffmpegLogTail);
         showLoading(true, `Could not play this video: ${message}`);
         toast(`Compatibility conversion failed: ${message}`);
@@ -1126,7 +1156,9 @@
     } else $('cc').classList.remove('selected');
     video.src = movie.url;
     video.load();
+    const thisPlayback = playbackVersion;
     video.addEventListener('loadedmetadata', () => {
+      if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
       applyAspectRatio($('aspectRatio').value, false);
       const saved = getPosition(movie);
       if (saved > 0 && saved < video.duration - 5) {
@@ -1286,7 +1318,7 @@
     if (!VIDEO_EXTENSIONS.has(linkExtension)) {
       return toast('Supported formats only: MP4, MKV, MOV, WebM, AVI and M4V.');
     }
-    manualMovies.push({ id: `manual-${crypto.randomUUID?.() || Date.now()}`, title, url, subtitle: subtitle || null, created: Date.now(), source: 'Manual' });
+    manualMovies.push({ id: `manual-${window.crypto?.randomUUID ? window.crypto.randomUUID() : Date.now()}`, title, url, subtitle: subtitle || null, created: Date.now(), source: 'Manual' });
     writeJSON('cp_manual', manualMovies);
     $('manualTitle').value = $('manualUrl').value = $('manualVtt').value = '';
     if (driveConnected && currentFolder()) loadDriveFolder(); else loadManualOnly();
