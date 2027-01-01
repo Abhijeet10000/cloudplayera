@@ -4,7 +4,7 @@ window.CONFIG = Object.freeze({
   PROJECT_NUMBER: "PASTE_YOUR_PROJECT_NUMBER",
 
   ALLOWED_EMAILS: [
-    "YOUR_GMAIL_ADDRESS@gmail.com"
+    "abhijeetkate1924@gmail.com"
   ],
 
   MOVIES_FOLDER_ID: ""
