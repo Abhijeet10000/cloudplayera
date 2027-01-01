@@ -1,7 +1,7 @@
 window.CONFIG = Object.freeze({
-  CLIENT_ID: "PASTE_YOUR_OAUTH_CLIENT_ID",
-  API_KEY: "PASTE_YOUR_API_KEY",
-  PROJECT_NUMBER: "PASTE_YOUR_PROJECT_NUMBER",
+  CLIENT_ID: "cloudplay-519512",
+  API_KEY: "AIzaSyBpzh75Wxr6u5TJK_JWkssckdpYsGXdwmU",
+  PROJECT_NUMBER: " 95106484508 ",
 
   ALLOWED_EMAILS: [
     "abhijeetkate1924@gmail.com"
