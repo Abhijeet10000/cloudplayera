@@ -13,6 +13,18 @@
   ].join(' ');
   const video = $('video');
 
+  // Native playback runs first. FFmpeg.wasm is loaded only when the browser
+  // cannot decode one of CloudPlayer's six allowed video formats.
+  let ffmpegInstance = null;
+  let ffmpegLoadPromise = null;
+  let ffmpegResourceUrls = [];
+  let ffmpegLogTail = [];
+  let compatibilityBusy = false;
+  let currentFallbackAttempted = false;
+  let usingConvertedPlayback = false;
+  let activeConvertedUrl = '';
+  let playbackVersion = 0;
+
   let movies = [];
   let currentMovie = null;
   let manualMovies = readJSON('cp_manual', []);
@@ -205,7 +217,7 @@
     $('driveConfigStatus').textContent = ok ? 'Configuration ready' : 'Complete config.js';
     $('driveConfigStatus').style.color = ok ? '#8bd6a1' : '#ffb36b';
     $('driveHelp').textContent = ok
-      ? 'Connect Google Drive, then browse My Drive or Shared with me using the built-in folder browser. Select a folder (or My Drive itself if your videos are stored at the top level). CloudPlayer reads supported videos and matching WebVTT subtitles. No Google Picker API key is required by this version.'
+      ? 'Connect Google Drive, then browse My Drive or Shared with me using the built-in folder browser. Select a folder (or My Drive itself if your videos are stored at the top level). CloudPlayer supports MP4, MKV, MOV, WebM, AVI and M4V. It tries native browser playback first, then uses FFmpeg WebAssembly in your browser to convert unsupported codecs to H.264/AAC MP4. Large-file conversion can be slow and use substantial memory. No Google Picker API key is required by this version.'
       : 'Before signing in, add your Google OAuth Web Client ID and at least one authorised Gmail address in config.js. Never add an OAuth Client Secret.';
     return ok;
   }
@@ -229,6 +241,188 @@
       }
     });
     if (!predicate()) throw new Error('The Google library did not initialise. Check your connection and browser settings.');
+  }
+
+  async function fetchAsBlobURL(url, mimeType) {
+    const response = await fetch(url, { mode: 'cors', cache: 'force-cache' });
+    if (!response.ok) throw new Error(`Could not download playback engine asset (${response.status}).`);
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(new Blob([blob], { type: mimeType }));
+    ffmpegResourceUrls.push(objectUrl);
+    return objectUrl;
+  }
+
+  async function ensureFFmpeg() {
+    if (ffmpegInstance) return ffmpegInstance;
+    if (ffmpegLoadPromise) return ffmpegLoadPromise;
+
+    ffmpegLoadPromise = (async () => {
+      showLoading(true, 'Loading browser video compatibility engine…');
+      const version = '0.12.10';
+      const packageBase = `https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@${version}/dist/umd`;
+      const coreBase = `https://cdn.jsdelivr.net/npm/@ffmpeg/core@${version}/dist/umd`;
+
+      await loadExternalScript(
+        `${packageBase}/ffmpeg.min.js`,
+        () => Boolean(window.FFmpegWASM?.FFmpeg),
+        'data-cloudplayer-ffmpeg'
+      );
+
+      // FFmpeg's UMD wrapper starts a separate Worker. Blob URLs avoid the
+      // cross-origin Worker restrictions commonly encountered with CDN URLs.
+      const [coreURL, wasmURL, classWorkerURL] = await Promise.all([
+        fetchAsBlobURL(`${coreBase}/ffmpeg-core.js`, 'text/javascript'),
+        fetchAsBlobURL(`${coreBase}/ffmpeg-core.wasm`, 'application/wasm'),
+        fetchAsBlobURL(`${packageBase}/814.ffmpeg.js`, 'text/javascript')
+      ]);
+
+      const engine = new window.FFmpegWASM.FFmpeg();
+      engine.on('log', ({ message }) => {
+        if (!message) return;
+        ffmpegLogTail.push(String(message));
+        if (ffmpegLogTail.length > 12) ffmpegLogTail.shift();
+      });
+      engine.on('progress', ({ progress }) => {
+        if (!compatibilityBusy || !Number.isFinite(progress)) return;
+        const percent = Math.max(0, Math.min(100, Math.round(progress * 100)));
+        showLoading(true, `Converting video for browser playback… ${percent}%`);
+      });
+      await engine.load({ coreURL, wasmURL, classWorkerURL });
+      ffmpegInstance = engine;
+      return engine;
+    })().catch(error => {
+      ffmpegLoadPromise = null;
+      throw new Error(`The compatibility engine could not start: ${error.message}`);
+    });
+
+    return ffmpegLoadPromise;
+  }
+
+  async function getMovieFileForConversion(movie) {
+    showLoading(true, 'Downloading video from Google Drive for compatibility conversion…');
+    let response;
+    try {
+      response = await fetch(movie.url, { method: 'GET', cache: 'no-store' });
+    } catch (error) {
+      throw new Error(`Could not fetch the movie stream. ${error.message || 'Check your connection.'}`);
+    }
+    if (!response.ok) {
+      let detail = '';
+      try { detail = (await response.clone().text()).slice(0, 180); } catch (_) { /* Ignore body read failures. */ }
+      throw new Error(`Movie download returned HTTP ${response.status}. ${detail}`);
+    }
+
+    const contentType = (response.headers.get('content-type') || movie.mimeType || '').toLowerCase();
+    const blob = await response.blob();
+    if (!blob.size) throw new Error('Google Drive returned an empty video file.');
+    if (/text\/html|application\/json/.test(contentType)) {
+      const detail = (await blob.slice(0, 180).text()).replace(/\s+/g, ' ');
+      throw new Error(`Google Drive returned a web page instead of video data. ${detail}`);
+    }
+
+    const sizeMiB = blob.size / (1024 * 1024);
+    if (sizeMiB > 700 && !window.confirm(`This video is ${Math.round(sizeMiB)} MB. Browser conversion can use substantial memory and may be slow. Continue?`)) {
+      throw new Error('Compatibility conversion was cancelled.');
+    }
+    if (blob.size > 1800 * 1024 * 1024) {
+      throw new Error('This file is larger than 1.8 GB. Browser conversion may exceed WebAssembly/browser memory limits.');
+    }
+
+    const originalName = String(movie.name || movie.title || 'cloudplayer-video').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const inputName = /\.[a-z0-9]{2,5}$/i.test(originalName)
+      ? originalName
+      : `${originalName}.${fileExtension(movie.name || movie.title) || 'video'}`;
+    return new File([blob], inputName, { type: contentType || blob.type || 'application/octet-stream' });
+  }
+
+  async function convertForBrowserPlayback(movie, requestedVersion) {
+    if (compatibilityBusy) return;
+    compatibilityBusy = true;
+    ffmpegLogTail = [];
+    let engine = null;
+    let mounted = false;
+    let inputPath = '';
+    const outputPath = `/output/cloudplayer-${Date.now()}.mp4`;
+
+    try {
+      const inputFile = await getMovieFileForConversion(movie);
+      if (requestedVersion !== playbackVersion) return;
+      engine = await ensureFFmpeg();
+      if (requestedVersion !== playbackVersion) return;
+
+      await engine.createDir('/input').catch(() => {});
+      await engine.createDir('/output').catch(() => {});
+      inputPath = `/input/${inputFile.name}`;
+
+      // WORKERFS avoids copying a large source file into the WASM heap.
+      try {
+        await engine.mount('WORKERFS', { files: [inputFile] }, '/input');
+        mounted = true;
+      } catch (mountError) {
+        console.warn('WORKERFS mount unavailable; using a memory copy:', mountError);
+        await engine.writeFile(inputPath, new Uint8Array(await inputFile.arrayBuffer()));
+      }
+
+      showLoading(true, 'Preparing compatible H.264/AAC video…');
+      const exitCode = await engine.exec([
+        '-hide_banner', '-y', '-i', inputPath,
+        '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
+        '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k',
+        '-threads', '1', '-movflags', '+faststart', '-f', 'mp4', outputPath
+      ]);
+
+      if (requestedVersion !== playbackVersion) return;
+      if (exitCode !== 0) {
+        const detail = ffmpegLogTail.slice(-4).join(' | ');
+        throw new Error(`FFmpeg could not convert this file. ${detail}`);
+      }
+
+      showLoading(true, 'Finishing converted video…');
+      const output = await engine.readFile(outputPath);
+      if (!output || !output.byteLength) throw new Error('The conversion completed but produced an empty video.');
+      const outputBytes = output.buffer.slice(output.byteOffset, output.byteOffset + output.byteLength);
+      const convertedBlob = new Blob([outputBytes], { type: 'video/mp4' });
+      if (activeConvertedUrl) URL.revokeObjectURL(activeConvertedUrl);
+      activeConvertedUrl = URL.createObjectURL(convertedBlob);
+      usingConvertedPlayback = true;
+      video.pause();
+      video.addEventListener('loadedmetadata', () => {
+        if (requestedVersion !== playbackVersion) return;
+        applyAspectRatio($('aspectRatio').value, false);
+        const saved = getPosition(movie);
+        if (saved > 0 && saved < video.duration - 5) video.currentTime = saved;
+        $('duration').textContent = fmt(video.duration);
+        showLoading(false);
+      }, { once: true });
+      video.src = activeConvertedUrl;
+      video.load();
+      showLoading(true, 'Converted successfully. Opening video…');
+      try {
+        await video.play();
+      } catch (_) {
+        showLoading(false);
+        toast('Video converted. Press Play to start.');
+      }
+    } catch (error) {
+      if (requestedVersion === playbackVersion) {
+        usingConvertedPlayback = false;
+        const message = error.message || 'Unknown conversion error.';
+        console.error('CloudPlayer compatibility conversion failed:', error, ffmpegLogTail);
+        showLoading(true, `Could not play this video: ${message}`);
+        toast(`Compatibility conversion failed: ${message}`);
+      }
+    } finally {
+      if (engine) {
+        try { await engine.deleteFile(outputPath); } catch (_) { /* Output may not exist. */ }
+        if (mounted) {
+          try { await engine.unmount('/input'); } catch (_) { /* Ignore cleanup failures. */ }
+        } else if (inputPath) {
+          try { await engine.deleteFile(inputPath); } catch (_) { /* Ignore cleanup failures. */ }
+        }
+      }
+      compatibilityBusy = false;
+    }
   }
 
   async function ensureIdentity() {
@@ -894,6 +1088,13 @@
 
   async function playMovie(movie) {
     if (!movie?.url) return;
+    playbackVersion += 1;
+    currentFallbackAttempted = false;
+    usingConvertedPlayback = false;
+    if (activeConvertedUrl) {
+      URL.revokeObjectURL(activeConvertedUrl);
+      activeConvertedUrl = '';
+    }
     if (movie.driveId && !driveConnected) {
       pendingResumeOnReconnect = true;
       setPage('settings');
@@ -991,7 +1192,22 @@
       showLoading(true, 'Google session expired. Reconnect to continue.');
       return;
     }
-    const message = video.error?.code === 4 ? 'This video format or codec is not supported by this browser.' : 'Playback failed. Check the file permissions and your connection.';
+
+    const errorCode = video.error?.code || 0;
+    if ((errorCode === 3 || errorCode === 4) && currentMovie && !usingConvertedPlayback && !currentFallbackAttempted) {
+      currentFallbackAttempted = true;
+      const version = playbackVersion;
+      showLoading(true, 'This file needs compatibility mode. Starting browser conversion…');
+      convertForBrowserPlayback(currentMovie, version);
+      return;
+    }
+
+    const details = video.error?.message ? ` (${video.error.message})` : '';
+    const message = usingConvertedPlayback
+      ? `The converted MP4 could not be decoded by this browser${details}.`
+      : errorCode === 2
+        ? `The video stream could not be downloaded. Check Google Drive access and your connection${details}.`
+        : `Playback failed (media error ${errorCode}). Try another file or use a supported H.264/AAC video${details}.`;
     showLoading(true, message);
     toast(message);
   });
@@ -1201,7 +1417,11 @@
     if (event.key.toLowerCase() === 'f' && currentMovie) $('fullscreen').click();
     if (event.key.toLowerCase() === 'm' && currentMovie) $('mute').click();
   });
-  window.addEventListener('beforeunload', savePosition);
+  window.addEventListener('beforeunload', () => {
+    savePosition();
+    if (activeConvertedUrl) URL.revokeObjectURL(activeConvertedUrl);
+    ffmpegResourceUrls.forEach(url => URL.revokeObjectURL(url));
+  });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') savePosition(); });
 
   // Initial state and configuration status.
