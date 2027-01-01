@@ -33,7 +33,7 @@
   if (!Array.isArray(manualMovies)) manualMovies = [];
   if (!Array.isArray(favourites)) favourites = [];
   if (!Array.isArray(folderStack)) folderStack = [];
-  if (folderId && !folderStack.length) folderStack = [{ id: folderId, name: 'Movies' }];
+  if (folderId && !folderStack.length) folderStack = [{ id: folderId, name: folderId === 'root' ? 'My Drive' : 'Movies' }];
 
   function readJSON(key, fallback) {
     try {
@@ -194,11 +194,19 @@
   }
 
   function configReady() {
-    const allowed = Array.isArray(CONFIG.ALLOWED_EMAILS) && CONFIG.ALLOWED_EMAILS.some(value => String(value).includes('@') && !String(value).toUpperCase().startsWith('YOUR_'));
-    const ok = Boolean(CONFIG.CLIENT_ID && !CONFIG.CLIENT_ID.startsWith('YOUR_') && CONFIG.API_KEY && !CONFIG.API_KEY.startsWith('YOUR_') && /^\d+$/.test(String(CONFIG.PROJECT_NUMBER || '')) && allowed);
+    const clientId = String(CONFIG.CLIENT_ID || '').trim();
+    const allowed = Array.isArray(CONFIG.ALLOWED_EMAILS) && CONFIG.ALLOWED_EMAILS.some(value => {
+      const email = String(value || '').trim();
+      return email.includes('@') && !email.toUpperCase().startsWith('YOUR_');
+    });
+    // The rewritten folder browser uses the Drive REST API directly. A Picker
+    // API key and Cloud project number are no longer needed by app.js.
+    const ok = Boolean(clientId && !clientId.startsWith('YOUR_') && clientId.endsWith('.apps.googleusercontent.com') && allowed);
     $('driveConfigStatus').textContent = ok ? 'Configuration ready' : 'Complete config.js';
     $('driveConfigStatus').style.color = ok ? '#8bd6a1' : '#ffb36b';
-    if (!ok) $('driveHelp').textContent = 'Before signing in, add your OAuth Client ID, Picker API key, Cloud project number and authorised Gmail addresses in config.js. Never add an OAuth Client Secret.';
+    $('driveHelp').textContent = ok
+      ? 'Connect Google Drive, then browse My Drive or Shared with me using the built-in folder browser. Select a folder (or My Drive itself if your videos are stored at the top level). CloudPlayer reads supported videos and matching WebVTT subtitles. No Google Picker API key is required by this version.'
+      : 'Before signing in, add your Google OAuth Web Client ID and at least one authorised Gmail address in config.js. Never add an OAuth Client Secret.';
     return ok;
   }
 
@@ -225,19 +233,6 @@
 
   async function ensureIdentity() {
     await loadExternalScript('https://accounts.google.com/gsi/client', () => Boolean(window.google?.accounts?.oauth2), 'data-cloudplayer-gis');
-  }
-
-  async function ensurePicker() {
-    await loadExternalScript('https://apis.google.com/js/api.js', () => Boolean(window.gapi?.load), 'data-cloudplayer-gapi');
-    await new Promise((resolve, reject) => {
-      window.gapi.load('picker', {
-        callback: resolve,
-        onerror: () => reject(new Error('Google Picker failed to load.')),
-        timeout: 15000,
-        ontimeout: () => reject(new Error('Google Picker timed out. Please try again.'))
-      });
-    });
-    if (!window.google?.picker?.PickerBuilder) throw new Error('Google Picker is unavailable.');
   }
 
   async function setupServiceWorker() {
@@ -419,36 +414,266 @@
     return response.json();
   }
 
-  async function openFolderPicker() {
+  function escapeDriveQuery(value) {
+    return String(value || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  }
+
+  async function listDriveChildren(parentId, sharedWithMe = false) {
+    const allFiles = [];
+    let pageToken = '';
+    do {
+      const params = new URLSearchParams({
+        q: sharedWithMe
+          ? 'sharedWithMe = true and trashed = false'
+          : `'${escapeDriveQuery(parentId)}' in parents and trashed = false`,
+        pageSize: '1000',
+        orderBy: 'folder,name',
+        fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,size,parents,driveId,shortcutDetails(targetId,targetMimeType))',
+        corpora: 'user',
+        spaces: 'drive',
+        includeItemsFromAllDrives: 'true',
+        supportsAllDrives: 'true'
+      });
+      if (pageToken) params.set('pageToken', pageToken);
+      const result = await driveApi(`https://www.googleapis.com/drive/v3/files?${params.toString()}`);
+      allFiles.push(...(result.files || []));
+      pageToken = result.nextPageToken || '';
+    } while (pageToken);
+    return allFiles;
+  }
+
+  function isVideoFile(file) {
+    return Boolean(file && (String(file.mimeType || '').toLowerCase().startsWith('video/') || VIDEO_EXTENSIONS.has(fileExtension(file.name))));
+  }
+
+  function openFolderPicker() {
     requireToken();
-    await ensurePicker();
     return new Promise((resolve, reject) => {
-      try {
-        const view = new google.picker.DocsView(google.picker.ViewId.FOLDERS);
-        view.setIncludeFolders(true);
-        view.setSelectFolderEnabled(true);
-        if (typeof view.setEnableDrives === 'function') view.setEnableDrives(true);
-        view.setMode(google.picker.DocsViewMode.LIST);
-        const builder = new google.picker.PickerBuilder()
-          .addView(view)
-          .setOAuthToken(token)
-          .setDeveloperKey(CONFIG.API_KEY)
-          .setAppId(String(CONFIG.PROJECT_NUMBER))
-          .setOrigin(window.location.origin)
-          .setTitle('Choose your CloudPlayer Movies folder')
-          .setCallback(data => {
-            const action = data[google.picker.Response.ACTION];
-            if (action === google.picker.Action.CANCEL) { resolve(null); return; }
-            if (action !== google.picker.Action.PICKED) return;
-            const docs = data[google.picker.Response.DOCUMENTS] || [];
-            const folder = docs[0];
-            if (!folder) { resolve(null); return; }
-            resolve({ id: folder[google.picker.Document.ID], name: folder[google.picker.Document.NAME] || 'Movies' });
+      let finished = false;
+      let mode = 'myDrive';
+      let stack = [{ id: 'root', name: 'My Drive' }];
+      let visibleItems = [];
+      let loadVersion = 0;
+      let searchValue = '';
+
+      const overlay = document.createElement('div');
+      overlay.setAttribute('role', 'presentation');
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:10000;display:grid;place-items:center;padding:18px;background:rgba(0,0,0,.72);backdrop-filter:blur(7px);';
+
+      const panel = document.createElement('section');
+      panel.setAttribute('role', 'dialog');
+      panel.setAttribute('aria-modal', 'true');
+      panel.setAttribute('aria-label', 'Choose a Google Drive movies folder');
+      panel.style.cssText = 'width:min(760px,96vw);max-height:min(780px,90vh);display:flex;flex-direction:column;overflow:hidden;background:#171d29;color:#eaf0fb;border:1px solid #344055;border-radius:18px;box-shadow:0 24px 90px rgba(0,0,0,.5);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;';
+
+      const header = document.createElement('div');
+      header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 20px;border-bottom:1px solid #303b4f;';
+      const headingWrap = document.createElement('div');
+      const heading = document.createElement('strong');
+      heading.textContent = 'Choose your CloudPlayer Movies folder';
+      heading.style.cssText = 'display:block;font-size:18px;';
+      const subheading = document.createElement('div');
+      subheading.textContent = 'Browse your own Drive folders or items shared with you.';
+      subheading.style.cssText = 'margin-top:4px;color:#aebbd0;font-size:12px;';
+      headingWrap.append(heading, subheading);
+      const closeButton = document.createElement('button');
+      closeButton.type = 'button';
+      closeButton.textContent = '×';
+      closeButton.setAttribute('aria-label', 'Close folder browser');
+      closeButton.style.cssText = 'width:36px;height:36px;border:1px solid #46546b;border-radius:10px;background:#222c3c;color:#fff;font-size:24px;cursor:pointer;';
+      header.append(headingWrap, closeButton);
+
+      const toolbar = document.createElement('div');
+      toolbar.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px 20px;border-bottom:1px solid #303b4f;';
+      const myDriveTab = document.createElement('button');
+      const sharedTab = document.createElement('button');
+      const backButton = document.createElement('button');
+      const useCurrentButton = document.createElement('button');
+      const search = document.createElement('input');
+      function styleToolbarButton(button, primary = false) {
+        button.type = 'button';
+        button.style.cssText = `padding:9px 12px;border:1px solid ${primary ? '#ffad59' : '#46546b'};border-radius:9px;background:${primary ? '#ffad59' : '#222c3c'};color:${primary ? '#17202d' : '#eef3fb'};font-weight:650;cursor:pointer;`;
+      }
+      myDriveTab.textContent = 'My Drive';
+      sharedTab.textContent = 'Shared with me';
+      backButton.textContent = '← Back';
+      useCurrentButton.textContent = 'Use this folder';
+      styleToolbarButton(myDriveTab);
+      styleToolbarButton(sharedTab);
+      styleToolbarButton(backButton);
+      styleToolbarButton(useCurrentButton, true);
+      search.type = 'search';
+      search.placeholder = 'Filter folders and videos…';
+      search.setAttribute('aria-label', 'Filter folders and videos');
+      search.style.cssText = 'flex:1;min-width:180px;padding:9px 11px;border:1px solid #46546b;border-radius:9px;background:#101722;color:#eef3fb;outline:none;';
+      toolbar.append(myDriveTab, sharedTab, backButton, useCurrentButton, search);
+
+      const breadcrumb = document.createElement('div');
+      breadcrumb.style.cssText = 'padding:10px 20px;color:#b9c5d8;font-size:12px;background:#131a25;border-bottom:1px solid #303b4f;';
+      const list = document.createElement('div');
+      list.setAttribute('aria-live', 'polite');
+      list.style.cssText = 'min-height:180px;overflow:auto;padding:10px 14px;';
+      const footer = document.createElement('div');
+      footer.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 20px;border-top:1px solid #303b4f;color:#aebbd0;font-size:12px;';
+      const footerNote = document.createElement('span');
+      footerNote.textContent = 'Videos are shown so you can choose their containing folder, even when they are stored directly in My Drive.';
+      const cancelButton = document.createElement('button');
+      cancelButton.type = 'button';
+      cancelButton.textContent = 'Cancel';
+      cancelButton.style.cssText = 'padding:9px 14px;border:1px solid #46546b;border-radius:9px;background:#222c3c;color:#eef3fb;cursor:pointer;';
+      footer.append(footerNote, cancelButton);
+      panel.append(header, toolbar, breadcrumb, list, footer);
+      overlay.append(panel);
+      document.body.append(overlay);
+
+      function finish(value) {
+        if (finished) return;
+        finished = true;
+        document.removeEventListener('keydown', onKeyDown);
+        overlay.remove();
+        resolve(value);
+      }
+      function onKeyDown(event) {
+        if (event.key === 'Escape') finish(null);
+      }
+      function makeMessage(message, isError = false) {
+        list.replaceChildren();
+        const node = document.createElement('div');
+        node.textContent = message;
+        node.style.cssText = `padding:28px 12px;text-align:center;color:${isError ? '#ff9d9d' : '#aebbd0'};`;
+        list.append(node);
+      }
+      function makeAction(label, onClick, primary = false) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.style.cssText = `flex:0 0 auto;padding:8px 11px;border:1px solid ${primary ? '#ffad59' : '#46546b'};border-radius:8px;background:${primary ? '#ffad59' : '#222c3c'};color:${primary ? '#17202d' : '#eef3fb'};font-size:12px;font-weight:650;cursor:pointer;`;
+        button.addEventListener('click', onClick);
+        return button;
+      }
+      function renderRows(items) {
+        list.replaceChildren();
+        const query = searchValue.trim().toLowerCase();
+        const filtered = items.filter(item => !query || String(item.name || '').toLowerCase().includes(query));
+        const folderItems = filtered.filter(item => item.mimeType === 'application/vnd.google-apps.folder');
+        const videoItems = filtered.filter(isVideoFile);
+        if (!filtered.length) {
+          makeMessage(query ? 'No folders or videos match this search.' : 'No folders or supported video files were found in this location.');
+          return;
+        }
+        filtered
+          .filter(item => item.mimeType === 'application/vnd.google-apps.folder' || isVideoFile(item))
+          .sort((a, b) => {
+            const aFolder = a.mimeType === 'application/vnd.google-apps.folder';
+            const bFolder = b.mimeType === 'application/vnd.google-apps.folder';
+            return aFolder === bFolder ? String(a.name).localeCompare(String(b.name)) : (aFolder ? -1 : 1);
+          })
+          .forEach(item => {
+            const isFolder = item.mimeType === 'application/vnd.google-apps.folder';
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex;align-items:center;gap:10px;padding:11px 9px;border-bottom:1px solid #293447;';
+            const icon = document.createElement('span');
+            icon.textContent = isFolder ? '📁' : '🎬';
+            icon.style.cssText = 'width:26px;text-align:center;font-size:18px;';
+            const info = document.createElement('div');
+            info.style.cssText = 'min-width:0;flex:1;';
+            const name = document.createElement('div');
+            name.textContent = item.name || (isFolder ? 'Untitled folder' : 'Untitled video');
+            name.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:650;color:#f0f4fb;';
+            const meta = document.createElement('div');
+            const size = Number(item.size || 0);
+            meta.textContent = isFolder ? 'Folder · Open to browse' : `Video file${size ? ` · ${formatBytes(size)}` : ''}`;
+            meta.style.cssText = 'margin-top:2px;color:#99a8bd;font-size:11px;';
+            info.append(name, meta);
+            row.append(icon, info);
+            if (isFolder) {
+              row.append(makeAction('Open', () => {
+                stack.push({ id: item.id, name: item.name || 'Folder' });
+                loadItems();
+              }));
+              row.append(makeAction('Select', () => finish({ id: item.id, name: item.name || 'Movies' }), true));
+            } else {
+              const parentId = Array.isArray(item.parents) ? item.parents[0] : '';
+              row.append(makeAction(parentId ? 'Use containing folder' : 'No parent folder', async () => {
+                if (!parentId) return;
+                try {
+                  const parent = parentId === 'root'
+                    ? { id: 'root', name: 'My Drive', mimeType: 'application/vnd.google-apps.folder' }
+                    : await driveApi(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(parentId)}?fields=id,name,mimeType`);
+                  if (parent.mimeType !== 'application/vnd.google-apps.folder') throw new Error('The video parent is not an accessible folder.');
+                  finish({ id: parent.id, name: parent.name || 'Movies' });
+                } catch (error) { makeMessage(error.message || 'Could not open the video containing folder.', true); }
+              }, true));
+            }
+            list.append(row);
           });
-        if (google.picker.Feature?.NAV_HIDDEN) builder.enableFeature(google.picker.Feature.NAV_HIDDEN);
-        builder.build().setVisible(true);
-      } catch (error) { reject(error); }
+        if (!folderItems.length && !videoItems.length) makeMessage('No folders or supported video files were found in this location.');
+      }
+      async function loadItems() {
+        if (finished) return;
+        const thisLoad = ++loadVersion;
+        list.replaceChildren();
+        makeMessage('Loading your Google Drive folders and videos…');
+        const atSharedRoot = mode === 'shared' && stack.length === 0;
+        const current = atSharedRoot ? null : stack[stack.length - 1];
+        breadcrumb.textContent = atSharedRoot ? 'Shared with me' : `${mode === 'shared' ? 'Shared with me  /  ' : ''}${stack.map(item => item.name).join('  /  ')}`;
+        backButton.disabled = atSharedRoot || (mode === 'myDrive' && stack.length <= 1) || (mode === 'shared' && stack.length === 0);
+        backButton.style.opacity = backButton.disabled ? '.45' : '1';
+        useCurrentButton.disabled = atSharedRoot;
+        useCurrentButton.style.opacity = atSharedRoot ? '.45' : '1';
+        myDriveTab.style.background = mode === 'myDrive' ? '#31435b' : '#222c3c';
+        sharedTab.style.background = mode === 'shared' ? '#31435b' : '#222c3c';
+        try {
+          const items = await listDriveChildren(atSharedRoot ? '' : current.id, atSharedRoot);
+          if (finished || thisLoad !== loadVersion) return;
+          visibleItems = items;
+          renderRows(visibleItems);
+        } catch (error) {
+          if (!finished && thisLoad === loadVersion) makeMessage(error.message || 'Could not read this Google Drive location.', true);
+        }
+      }
+
+      myDriveTab.addEventListener('click', () => {
+        mode = 'myDrive';
+        stack = [{ id: 'root', name: 'My Drive' }];
+        search.value = '';
+        searchValue = '';
+        loadItems();
+      });
+      sharedTab.addEventListener('click', () => {
+        mode = 'shared';
+        stack = [];
+        search.value = '';
+        searchValue = '';
+        loadItems();
+      });
+      backButton.addEventListener('click', () => {
+        if (mode === 'myDrive' && stack.length > 1) stack.pop();
+        else if (mode === 'shared' && stack.length > 0) stack.pop();
+        loadItems();
+      });
+      useCurrentButton.addEventListener('click', () => {
+        if (mode === 'shared' && stack.length === 0) return;
+        const current = stack[stack.length - 1];
+        if (current) finish({ id: current.id, name: current.name || 'Movies' });
+      });
+      search.addEventListener('input', () => { searchValue = search.value; renderRows(visibleItems); });
+      closeButton.addEventListener('click', () => finish(null));
+      cancelButton.addEventListener('click', () => finish(null));
+      overlay.addEventListener('click', event => { if (event.target === overlay) finish(null); });
+      document.addEventListener('keydown', onKeyDown);
+      loadItems();
+      closeButton.focus();
     });
+  }
+
+  function formatBytes(value) {
+    if (!Number.isFinite(value) || value <= 0) return '';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let size = value;
+    let index = 0;
+    while (size >= 1024 && index < units.length - 1) { size /= 1024; index++; }
+    return `${size.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
   }
 
   async function chooseFolder() {
@@ -481,7 +706,9 @@
         q: `'${folder.id.replace(/'/g, "\\'")}' in parents and trashed = false`,
         pageSize: '1000',
         orderBy: 'folder,name',
-        fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,size,parents,capabilities(canDownload))',
+        fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,size,parents,driveId,capabilities(canDownload))',
+        corpora: 'user',
+        spaces: 'drive',
         includeItemsFromAllDrives: 'true',
         supportsAllDrives: 'true'
       });
@@ -537,7 +764,7 @@
       return;
     }
     // Resolve the displayed folder name from Drive metadata (the configured ID may have no saved label).
-    if (!folder.name || folder.name === 'Movies') {
+    if (folder.id !== 'root' && (!folder.name || folder.name === 'Movies')) {
       try {
         const metadata = await driveApi(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(folder.id)}?fields=id,name,mimeType`);
         folder.name = metadata.name || folder.name || 'Movies';
