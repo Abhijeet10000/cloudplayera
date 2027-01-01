@@ -2,7 +2,7 @@
 window.CONFIG = Object.freeze({
 
   // Google OAuth Web Client ID
-  CLIENT_ID: "cloudplay-519512",
+  CLIENT_ID: "95106484508-hc9ajkbis53kd6k5e4sis8q3ff9idkaa.apps.googleusercontent.com",
 
   // Google Picker API Key
   API_KEY: "AIzaSyBpzh75Wxr6u5TJK_JWkssckdpYsGXdwmU",
