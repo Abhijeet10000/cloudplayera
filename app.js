@@ -4,7 +4,7 @@
 
   const CONFIG = window.CONFIG || {};
   const $ = id => document.getElementById(id);
-  const VIDEO_EXTENSIONS = new Set(['mp4', 'mkv', 'webm', 'mov', 'm4v']);
+  const VIDEO_EXTENSIONS = new Set(['mp4', 'mkv', 'mov', 'webm', 'avi', 'm4v']);
   const SUBTITLE_EXTENSIONS = new Set(['vtt']);
   const DRIVE_SCOPE = [
     'openid',
@@ -443,7 +443,9 @@
   }
 
   function isVideoFile(file) {
-    return Boolean(file && (String(file.mimeType || '').toLowerCase().startsWith('video/') || VIDEO_EXTENSIONS.has(fileExtension(file.name))));
+    // CloudPlayer intentionally supports only the six requested filename extensions.
+    // MIME type alone is not enough: it could include a format the player does not target.
+    return Boolean(file && VIDEO_EXTENSIONS.has(fileExtension(file.name)));
   }
 
   function openFolderPicker() {
@@ -779,7 +781,7 @@
       folderFiles = raw;
       childFolders = raw.filter(file => file.mimeType === 'application/vnd.google-apps.folder')
         .map(file => ({ id: file.id, name: file.name })).sort((a, b) => a.name.localeCompare(b.name));
-      const videos = raw.filter(file => file.mimeType?.startsWith('video/') || VIDEO_EXTENSIONS.has(fileExtension(file.name)));
+      const videos = raw.filter(isVideoFile);
       const subtitles = raw.filter(file => SUBTITLE_EXTENSIONS.has(fileExtension(file.name)));
       const subtitleByName = new Map(subtitles.map(file => [baseName(file.name), file]));
       const driveMovies = videos.map(file => {
@@ -1063,6 +1065,11 @@
     const url = $('manualUrl').value.trim();
     const subtitle = $('manualVtt').value.trim();
     if (!title || !/^https?:\/\//i.test(url)) return toast('Enter a title and valid direct video URL.');
+    let linkExtension = '';
+    try { linkExtension = fileExtension(new URL(url).pathname); } catch (_) { /* handled below */ }
+    if (!VIDEO_EXTENSIONS.has(linkExtension)) {
+      return toast('Supported formats only: MP4, MKV, MOV, WebM, AVI and M4V.');
+    }
     manualMovies.push({ id: `manual-${crypto.randomUUID?.() || Date.now()}`, title, url, subtitle: subtitle || null, created: Date.now(), source: 'Manual' });
     writeJSON('cp_manual', manualMovies);
     $('manualTitle').value = $('manualUrl').value = $('manualVtt').value = '';
