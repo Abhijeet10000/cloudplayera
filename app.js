@@ -2061,15 +2061,7 @@
     showAuthExpiredDeferred(currentMovie);
   }
 }
-  }
-     let lastAuthNotifyAt = 0;
-
-function notifyAuthRequired(data) {
-  const now = Date.now();
-  if (now - lastAuthNotifyAt < 30000) return; // max once per 30s
-  lastAuthNotifyAt = now;
-  // ... existing CP_STREAM_AUTH_REQUIRED logic
-}                                       
+  }                                     
                                             
     } else if (data.type === 'CP_STREAM_ERROR') {
       recordStreamEvent(data);
