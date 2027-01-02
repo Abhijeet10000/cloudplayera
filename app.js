@@ -799,8 +799,116 @@
     card.querySelector('h3').textContent = movie.title;
     card.querySelector('p').textContent = `${movie.source || 'Movie'}${isFavourite(movie) ? '  ♥' : ''}`;
     card.addEventListener('click', () => playMovie(movie));
+    
     return card;
   }
+  async function downloadCurrentMovie() {
+  const movie = currentMovie;
+  if (!movie) {
+    toast('Choose a movie first.');
+    return;
+  }
+
+  const btn = $('downloadMovieBtn');
+  const oldLabel = btn ? btn.textContent : '';
+
+  try {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '⬇ Downloading…';
+    }
+
+    // Ensure the Service Worker has a fresh token before fetching
+    if (movie.driveId) {
+      if (!token || tokenExpiry <= Date.now() + 10000) {
+        throw new Error('Google session expired. Reconnect before downloading.');
+      }
+      await sendTokenToWorker();
+    }
+
+    const response = await fetch(movie.url, {
+      method: 'GET',
+      cache: 'no-store'
+    });
+
+    if (response.status === 401) {
+      throw new Error('Google session expired (HTTP 401). Reconnect and try again.');
+    }
+    if (!response.ok) {
+      throw new Error(`Download failed with HTTP ${response.status}.`);
+    }
+
+    const contentType = (response.headers.get('content-type') || movie.mimeType || 'application/octet-stream');
+    if (/text\/html|application\/json/i.test(contentType)) {
+      throw new Error('Google Drive returned a web page instead of the video file.');
+    }
+
+    // Stream to disk with progress where supported
+    const total = Number(response.headers.get('content-length')) || Number(movie.size) || 0;
+
+    let blob;
+    if (response.body?.getReader) {
+      const reader = response.body.getReader();
+      const chunks = [];
+      let loaded = 0;
+      let lastToast = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        loaded += value.byteLength;
+
+        const now = performance.now();
+        if (now - lastToast > 1000) {
+          lastToast = now;
+          const pct = total > 0 ? ` (${Math.round((loaded / total) * 100)}%)` : '';
+          if (btn) btn.textContent = `⬇ ${formatBytes(loaded)}${pct}`;
+        }
+      }
+      blob = new Blob(chunks, { type: contentType });
+    } else {
+      blob = await response.blob();
+    }
+
+    if (!blob.size) {
+      throw new Error('Downloaded file is empty.');
+    }
+
+    // Build a safe filename
+    const rawName =
+      movie.name ||
+      movie.title ||
+      `cloudplayer-${movie.driveId || Date.now()}`;
+    const extMatch = String(rawName).match(/\.[a-z0-9]{2,5}$/i);
+    const safeBase = String(rawName)
+      .replace(/\.[^.]+$/, '')
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .slice(0, 120) || 'cloudplayer-video';
+    const fallbackExt = (movie.mimeType || '').includes('matroska') ? '.mkv' : '.mp4';
+    const filename = extMatch ? `${safeBase}${extMatch[0]}` : `${safeBase}${fallbackExt}`;
+
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = filename;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+
+    toast(`Downloaded: ${filename}`);
+  } catch (error) {
+    console.error('CloudPlayer download failed:', error);
+    toast(`Download failed: ${describeError(error)}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = oldLabel || '⬇ Download';
+    }
+  }
+}
 
   function fillGrid(id, list, emptyMessage = 'Nothing here yet.') {
     const root = $(id);
