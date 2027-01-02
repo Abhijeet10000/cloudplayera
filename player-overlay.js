@@ -284,3 +284,142 @@
   // Expose for debugging / app.js integration if needed
   window.CloudPlayerOverlay = { showOverlay, hideOverlay, refreshLanguages, selectLanguage };
 })();
+  /* ── 6. Pre-play detail sheet ──────────────────────────────────── */
+  const sheet      = $('detailSheet');
+  const sheetArt   = $('detailArt');
+  const sheetTitle = $('detailTitle');
+  const sheetMeta  = $('detailMeta');
+  const sheetPlay  = $('detailPlay');
+  const sheetResume= $('detailResume');
+  const sheetFav   = $('detailFav');
+
+  let pendingMovie = null;
+
+  function fmtBytes(n){
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n/1024).toFixed(1) + ' KB';
+    if (n < 1073741824) return (n/1048576).toFixed(1) + ' MB';
+    return (n/1073741824).toFixed(2) + ' GB';
+  }
+  function fmtTime(s){
+    s = Math.floor(Number(s) || 0);
+    const h = Math.floor(s/3600), m = Math.floor((s%3600)/60), r = s%60;
+    return h ? `${h}:${String(m).padStart(2,'0')}:${String(r).padStart(2,'0')}`
+             : `${m}:${String(r).padStart(2,'0')}`;
+  }
+
+  function openDetail(movie){
+    if (!movie || !sheet) return;
+    pendingMovie = movie;
+
+    sheetTitle.textContent = movie.title || 'Untitled';
+
+    const ext = (movie.name || movie.url || '').split('.').pop().toUpperCase();
+    const parts = [];
+    if (movie.source) parts.push(movie.source);
+    if (ext && ext.length <= 4) parts.push(ext);
+    if (movie.size) parts.push(fmtBytes(movie.size));
+    sheetMeta.textContent = parts.join(' • ');
+
+    if (movie.thumbnail){
+      sheetArt.style.backgroundImage = `url("${movie.thumbnail}")`;
+      sheetArt.classList.add('has-art');
+    } else {
+      sheetArt.style.backgroundImage = '';
+      sheetArt.classList.remove('has-art');
+    }
+
+    // Resume button if a saved position exists
+    const saved = Number(localStorage.getItem(
+      'cp_pos_' + encodeURIComponent(movie.driveId ? `drive:${movie.driveId}` : `url:${movie.url}`)
+    ) || 0);
+    if (saved > 5){
+      sheetResume.hidden = false;
+      sheetResume.textContent = `▶ Resume at ${fmtTime(saved)}`;
+    } else {
+      sheetResume.hidden = true;
+    }
+
+    // Favourite state
+    const favKeys = JSON.parse(localStorage.getItem('cp_favourites') || '[]');
+    const key = movie.driveId ? `drive:${movie.driveId}` : `url:${movie.url}`;
+    const isFav = favKeys.includes(key) || (movie.url && favKeys.includes(movie.url));
+    sheetFav.textContent = isFav ? '♥ Favourited' : '♡ Favourite';
+    sheetFav.classList.toggle('fav', isFav);
+
+    sheet.hidden = false;
+    showOverlay();
+  }
+
+  function closeDetail(){
+    if (!sheet) return;
+    sheet.hidden = true;
+    pendingMovie = null;
+  }
+
+  $('detailClose')?.addEventListener('click', closeDetail);
+  $('detailBackdrop')?.addEventListener('click', closeDetail);
+
+  sheetPlay?.addEventListener('click', () => {
+    if (!pendingMovie) return;
+    const m = pendingMovie;
+    closeDetail();
+    // Delegate to app.js's existing play path
+    if (window.playMovie) window.playMovie(m);
+    else {
+      // Fallback: simulate a card click via the same route app.js uses.
+      // If app.js exposes playMovie globally this branch never runs.
+      document.dispatchEvent(new CustomEvent('cp:play', { detail: m }));
+    }
+  });
+
+  sheetResume?.addEventListener('click', () => {
+    if (!pendingMovie) return;
+    const m = pendingMovie;
+    closeDetail();
+    if (window.playMovie) window.playMovie(m);
+    else document.dispatchEvent(new CustomEvent('cp:play', { detail: m }));
+  });
+
+  sheetFav?.addEventListener('click', () => {
+    if (!pendingMovie) return;
+    const m = pendingMovie;
+    const key = m.driveId ? `drive:${m.driveId}` : `url:${m.url}`;
+    let favs = JSON.parse(localStorage.getItem('cp_favourites') || '[]');
+    const exists = favs.includes(key) || (m.url && favs.includes(m.url));
+    if (exists){
+      favs = favs.filter(v => v !== key && v !== m.url);
+      sheetFav.textContent = '♡ Favourite';
+      sheetFav.classList.remove('fav');
+    } else {
+      favs.push(key);
+      sheetFav.textContent = '♥ Favourited';
+      sheetFav.classList.add('fav');
+    }
+    localStorage.setItem('cp_favourites', JSON.stringify(favs));
+    // Let app.js re-render the grids if it listens
+    document.dispatchEvent(new CustomEvent('cp:favourites-changed'));
+  });
+
+  // ESC closes the sheet
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && sheet && !sheet.hidden) closeDetail();
+  });
+
+  /* Intercept clicks on movie cards to open the sheet first */
+  document.addEventListener('click', e => {
+    const card = e.target.closest('.movie-card');
+    if (!card) return;
+    // Only intercept when the card carries a movie reference.
+    // app.js stores the movie on the element via its own closure, so we
+    // rely on a data attribute we add in app.js (see below) or on the
+    // title text to look it up in the current list.
+    const title = card.querySelector('h3')?.textContent || '';
+    const movie = window.__cpFindMovie?.(title);
+    if (movie){
+      e.stopPropagation();
+      e.preventDefault();
+      openDetail(movie);
+    }
+  }, true);
