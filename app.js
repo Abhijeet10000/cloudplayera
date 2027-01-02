@@ -266,6 +266,10 @@
         'Your Google Drive session expired (HTTP 401). Reconnect to resume where you left off.',
         { showReconnect: true, showRetry: false }
       );
+      return;
+    }
+    if (!activeConversion) {
+      showLoading(true, 'Buffering…', { stage: 'Buffering', indeterminate: true });
     }
   });
 
@@ -3463,8 +3467,757 @@ if (dlBtn) {
     // The remainder of startStreamPlayer and the rest of the file (playMovie,
     // reloadCurrentMovie, boot/init listeners, etc.) should be kept unchanged
     // from your original file. The popup-free logic above is what stops the modal.
-    return { ok: false, kind: 'incomplete-paste', message: 'Paste the rest of startStreamPlayer and I will merge it.' };
+    return { ok: false, kind: 'not-integrated', message: 'The optional StreamPlayer engine is not connected to playMovie in this build.' };
   }
 
-  // ====== END OF POPUP-FREE PATCH ======
+  async function playMovie(movie, { skipCache = false } = {}) {
+    if (!movie?.url) return;
+
+    cancelActiveConversion('Starting another video.');
+    clearLoadedMetaHandler();
+
+    playbackVersion += 1;
+    const thisPlayback = playbackVersion;
+    currentFallbackAttempted = false;
+    usingConvertedPlayback = false;
+    activePlaybackSource = 'native';
+
+    if (activeConvertedUrl) {
+      URL.revokeObjectURL(activeConvertedUrl);
+      activeConvertedUrl = '';
+    }
+
+    if (movie.driveId && !driveConnected) {
+      pendingResumeOnReconnect = true;
+      setPage('settings');
+      toast('Reconnect Google Drive before playing this movie.');
+      $('reconnectBanner').classList.add('show');
+      return;
+    }
+
+    if (movie.driveId) {
+      lastStreamEvents.delete(movie.driveId);
+    }
+
+    savePosition();
+    currentMovie = movie;
+    remember(movie);
+    setPage('player');
+
+    $('videoEmpty').style.display = 'none';
+    $('playingTitle').textContent = movie.title;
+    $('playingMeta').textContent = `${movie.source || 'Movie'} • ${fileExtension(movie.name || movie.url).toUpperCase() || 'VIDEO'}${movie.size ? ` • ${formatBytes(movie.size)}` : ''}`;
+    updateHeart();
+
+    showLoading(true, 'Preparing playback…', { stage: 'Starting', indeterminate: true });
+    video.pause();
+    video.removeAttribute('src');
+    video.querySelectorAll('track').forEach(track => track.remove());
+    video.load();
+
+    if (movie.subtitle) {
+      const track = document.createElement('track');
+      track.kind = 'subtitles';
+      track.label = 'English';
+      track.srclang = 'en';
+      track.src = movie.subtitle;
+      video.appendChild(track);
+      track.addEventListener('load', () => {
+        track.track.mode = 'showing';
+        $('cc').classList.add('selected');
+      });
+    } else {
+      $('cc').classList.remove('selected');
+    }
+
+    // Fast metadata-only cache check (takes <1ms on a miss; never opens blob
+    // store unless a previously converted copy actually exists).
+    if (!skipCache) {
+      const cached = await getCachedConvertedVideo(movie);
+      if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
+
+      if (cached?.blob) {
+        currentFallbackAttempted = true;
+        showLoading(true, 'Opening saved compatible copy…', { stage: 'Cached playback', indeterminate: true });
+        const ok = await tryPlayBlob(movie, cached.blob, thisPlayback, 'saved compatible copy', true);
+        if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
+        if (ok) {
+          render();
+          return;
+        }
+        // Corrupt/unplayable cached copy: delete it and fall back to direct native stream.
+        console.warn('CloudPlayer cached copy failed playback; removing corrupt cache entry.');
+        await deleteCachedConvertedVideo(movie);
+        usingConvertedPlayback = false;
+        activePlaybackSource = 'native';
+        currentFallbackAttempted = false;
+        if (activeConvertedUrl) {
+          URL.revokeObjectURL(activeConvertedUrl);
+          activeConvertedUrl = '';
+        }
+      }
+    }
+
+    // Ensure Service Worker holds the current token before starting the first Range request.
+    if (movie.driveId) {
+      await sendTokenToWorker();
+      if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
+    }
+
+    showLoading(true, 'Streaming directly from Google Drive…', {
+      stage: 'Direct stream',
+      indeterminate: true
+    });
+
+    const onLoadedMeta = () => {
+      if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
+      clearLoadedMetaHandler();
+
+      applyAspectRatio($('aspectRatio').value, false);
+
+      const saved = getPosition(movie);
+      if (saved > 0 && Number.isFinite(video.duration) && saved < video.duration - 5) {
+        video.currentTime = saved;
+        toast(`Resumed at ${fmt(saved)}`);
+      }
+
+      $('duration').textContent = fmt(video.duration);
+      showLoading(false);
+    };
+    activeLoadedMetaHandler = onLoadedMeta;
+    video.addEventListener('loadedmetadata', onLoadedMeta, { once: true });
+
+    // Setting video.src starts Range loading immediately (no redundant load()).
+    video.src = movie.url;
+
+    try {
+      await video.play();
+    } catch (_) {
+      if (thisPlayback === playbackVersion && !video.error) {
+        showLoading(false);
+        toast('Press Play to start this video.');
+      }
+    }
+
+    render();
+  }
+
+  async function reloadCurrentMovie() {
+    if (!currentMovie?.driveId) return;
+
+    const saved =
+      Number.isFinite(video.currentTime) && video.currentTime > 0
+        ? video.currentTime
+        : getPosition(currentMovie);
+
+    const movie = currentMovie;
+    cancelActiveConversion('Reconnecting.');
+    clearLoadedMetaHandler();
+
+    playbackVersion += 1;
+    const thisPlayback = playbackVersion;
+    currentFallbackAttempted = false;
+    usingConvertedPlayback = false;
+    activePlaybackSource = 'native';
+    lastStreamEvents.delete(movie.driveId);
+
+    if (activeConvertedUrl) {
+      URL.revokeObjectURL(activeConvertedUrl);
+      activeConvertedUrl = '';
+    }
+
+    showLoading(true, 'Reconnecting to Google Drive…', { stage: 'Reconnecting', indeterminate: true });
+    await sendTokenToWorker();
+    if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
+
+    const onLoadedMeta = async () => {
+      if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
+      clearLoadedMetaHandler();
+      if (saved > 0 && Number.isFinite(video.duration) && saved < video.duration - 2) {
+        video.currentTime = saved;
+      }
+      showLoading(false);
+      try {
+        await video.play();
+      } catch (_) {
+        toast('Session refreshed. Press Play to resume.');
+      }
+    };
+    activeLoadedMetaHandler = onLoadedMeta;
+    video.addEventListener('loadedmetadata', onLoadedMeta, { once: true });
+
+    video.pause();
+    video.src = movie.url;
+  }
+
+  function updateHeart() {
+    const active = currentMovie && isFavourite(currentMovie);
+    $('favoriteBtn').classList.toggle('fav', Boolean(active));
+    $('favoriteBtn').textContent = active ? '♥' : '♡';
+    $('favoriteBtn').title = active
+      ? 'Remove from favourites'
+      : 'Add to favourites';
+  }
+
+  /* ========================================================================
+     Player Controls & Events
+     ======================================================================== */
+  $('playPause').addEventListener('click', () => {
+    if (!currentMovie) return toast('Choose a movie first.');
+    if (video.paused) {
+      video.play().catch(() => toast('Playback could not start.'));
+    } else {
+      video.pause();
+    }
+  });
+
+  video.addEventListener('play', () => {
+    $('playPause').textContent = 'Ⅱ';
+  });
+
+  video.addEventListener('pause', () => {
+    $('playPause').textContent = '▶';
+  });
+
+  $('back10').addEventListener('click', () => {
+    video.currentTime = Math.max(0, video.currentTime - 10);
+  });
+
+  $('forward10').addEventListener('click', () => {
+    if (Number.isFinite(video.duration)) {
+      video.currentTime = Math.min(video.duration, video.currentTime + 10);
+    }
+  });
+
+  video.addEventListener('timeupdate', () => {
+    if (video.duration) {
+      $('seek').value = String(
+        Math.round((video.currentTime / video.duration) * 1000)
+      );
+      $('currentTime').textContent = fmt(video.currentTime);
+      $('duration').textContent = fmt(video.duration);
+    }
+    savePosition();
+  });
+
+  video.addEventListener('loadeddata', () => {
+    if (!activeConversion) showLoading(false);
+  });
+
+  video.addEventListener('error', async () => {
+    // Ignore errors fired while clearing src or switching movies
+    if (!currentMovie || !video.getAttribute('src')) return;
+    // tryPlayBlob handles its own errors during multi-tier conversion testing
+    if (activeConversion) return;
+
+    const thisPlayback = playbackVersion;
+    const movie = currentMovie;
+
+    if (isAuthExpiredNow()) {
+      pendingResumeOnReconnect = true;
+      setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
+      $('reconnectBanner').classList.add('show');
+      $('playerReconnectBanner')?.classList.add('show');
+      showPlaybackFailure(
+        movie,
+        'Session expired',
+        'Google session expired. Reconnect to continue playback.',
+        { showReconnect: true, showRetry: false }
+      );
+      return;
+    }
+
+    const errorCode = video.error?.code || 0;
+
+    // A previously cached copy failed during playback -> let user delete & retry
+    if (activePlaybackSource === 'cache' && usingConvertedPlayback) {
+      showPlaybackFailure(
+        movie,
+        'Cached copy error',
+        'The saved compatible copy could not be decoded. Delete it and try again.',
+        { showClearCache: true, showRetry: false }
+      );
+      return;
+    }
+
+    // Never start FFmpeg for network interruptions (MEDIA_ERR_NETWORK = 2)
+    if (errorCode === 2) {
+      showPlaybackFailure(
+        movie,
+        'Network error',
+        'The stream was interrupted before playback could finish. Check your connection and retry.',
+        { showRetry: true }
+      );
+      toast('Network error while streaming video.');
+      return;
+    }
+
+    // For decode (3) or source-not-supported (4), verify via a 1-byte Range probe
+    // that the real problem is a codec/container issue — NOT HTTP 401/403/404/SW/network!
+    if ((errorCode === 3 || errorCode === 4) && !usingConvertedPlayback && !currentFallbackAttempted) {
+      currentFallbackAttempted = true;
+      showLoading(true, 'Checking stream before compatibility mode…', {
+        stage: 'Diagnosing',
+        indeterminate: true
+      });
+
+      const probe = await probeStreamBeforeConversion(movie, thisPlayback);
+      if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
+
+      if (!probe.ok) {
+        if (probe.kind === 'cancelled') return;
+        if (probe.kind === 'auth') {
+          pendingResumeOnReconnect = true;
+          token = '';
+          tokenExpiry = 0;
+          driveConnected = false;
+          sessionStorage.removeItem('cp_access_token');
+          sessionStorage.removeItem('cp_token_expiry');
+          clearWorkerToken();
+          setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
+          showPlaybackFailure(movie, 'Session expired', probe.message, {
+            showReconnect: true,
+            showRetry: false
+          });
+          return;
+        }
+        showPlaybackFailure(
+          movie,
+          probe.kind === 'sw' ? 'Streaming inactive' : 'Stream error',
+          probe.message,
+          { showRetry: true }
+        );
+        toast(probe.message);
+        return;
+      }
+
+      // Large-file safety: keep direct streaming as the first attempt, but do not
+      // download a multi-GB movie into browser memory for FFmpeg.wasm conversion.
+      // Browser conversion is intentionally limited because WebAssembly/browser
+      // memory is not suitable for full-file conversion of very large movies.
+      const sourceSizeBytes = Number(probe.size) || Number(movie.size) || 0;
+      if (sourceSizeBytes > MAX_CONVERSION_BYTES) {
+        const sizeLabel = formatBytes(sourceSizeBytes);
+        const limitLabel = formatBytes(MAX_CONVERSION_BYTES);
+        const largeFileMessage =
+          `Direct streaming was attempted, but this browser could not decode the file. ` +
+          `The file is ${sizeLabel}; CloudPlayer's safe browser-conversion limit is ${limitLabel}. ` +
+          `To play this large file here, it needs a browser-compatible MP4 (H.264 video + AAC audio), ` +
+          `or a server-side streaming/transcoding service. The browser will not download the entire movie ` +
+          `into memory because that can freeze or crash the tab.`;
+        showPlaybackFailure(movie, 'Large file needs compatible video', largeFileMessage, {
+          showRetry: true
+        });
+        toast('Large file: direct playback failed; unsafe browser conversion was skipped.');
+        return;
+      }
+
+      // Smaller files only: run the existing inspect -> remux -> selective encode pipeline.
+      convertForBrowserPlayback(movie, thisPlayback, sourceSizeBytes);
+      return;
+    }
+
+    const details = video.error?.message ? ` (${video.error.message})` : '';
+    const message = usingConvertedPlayback
+      ? `The converted MP4 could not be decoded by this browser${details}.`
+      : `Playback failed (media error ${errorCode}). Try another file or use a supported H.264/AAC video${details}.`;
+
+    showPlaybackFailure(movie, 'Playback error', message, { showRetry: true });
+    toast(message);
+  });
+
+  $('seek').addEventListener('input', () => {
+    if (video.duration) {
+      video.currentTime = (Number($('seek').value) / 1000) * video.duration;
+    }
+  });
+
+  $('volume').addEventListener('input', () => {
+    video.volume = Number($('volume').value);
+    video.muted = video.volume === 0;
+    updateMute();
+  });
+
+  $('mute').addEventListener('click', () => {
+    video.muted = !video.muted;
+    updateMute();
+  });
+
+  function updateMute() {
+    $('mute').textContent = video.muted || video.volume === 0 ? '🔇' : '🔊';
+  }
+
+  $('speed').addEventListener('change', () => {
+    video.playbackRate = Number($('speed').value);
+    toast(`Playback speed ${$('speed').value}x`);
+  });
+
+  $('aspectRatio').addEventListener('change', () =>
+    applyAspectRatio($('aspectRatio').value, true)
+  );
+
+  applyAspectRatio(localStorage.getItem('cp_aspect_ratio') || 'original');
+
+  $('cc').addEventListener('click', () => {
+    const tracks = [...video.textTracks];
+    if (!tracks.length) return toast('No subtitle file supplied for this movie.');
+
+    const showing = tracks.some(track => track.mode === 'showing');
+    tracks.forEach(track => {
+      track.mode = showing ? 'disabled' : 'showing';
+    });
+    $('cc').classList.toggle('selected', !showing);
+  });
+
+  $('fullscreen').addEventListener('click', () => {
+    const box = $('videoBox');
+    if (document.fullscreenElement) document.exitFullscreen?.();
+    else if (box.requestFullscreen) box.requestFullscreen();
+    else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+  });
+
+  $('cast').addEventListener('click', async () => {
+    if (video.remote?.prompt) {
+      try {
+        await video.remote.prompt();
+        toast('Opening available playback devices…');
+      } catch (error) {
+        toast(
+          error.name === 'NotFoundError'
+            ? 'No compatible cast device found.'
+            : 'Casting could not start in this browser.'
+        );
+      }
+    } else if (video.webkitShowPlaybackTargetPicker) {
+      video.webkitShowPlaybackTargetPicker();
+    } else {
+      toast('Remote playback is not supported by this browser.');
+    }
+  });
+
+  $('favoriteBtn').addEventListener('click', () =>
+    toggleFavourite(currentMovie)
+  );
+
+  $('backToMovies').addEventListener('click', () => setPage('movies'));
+
+  /* ========================================================================
+     Navigation, Search, Folder Browsing & Settings Controls
+     ======================================================================== */
+  $('nav').addEventListener('click', event => {
+    const button = event.target.closest('button[data-page]');
+    if (button) setPage(button.dataset.page);
+  });
+
+  document.querySelectorAll('[data-goto]').forEach(button =>
+    button.addEventListener('click', () => setPage(button.dataset.goto))
+  );
+
+  $('heroPlay').addEventListener('click', () => setPage('movies'));
+  $('movieSearch').addEventListener('input', renderAll);
+  $('sortMovies').addEventListener('change', renderAll);
+
+  $('menuBtn').addEventListener('click', () => {
+    $('sidebar').classList.toggle('open');
+    $('backdrop').classList.toggle('show');
+  });
+
+  $('backdrop').addEventListener('click', () => {
+    $('sidebar').classList.remove('open');
+    $('backdrop').classList.remove('show');
+  });
+
+  $('refreshBtn').addEventListener('click', () =>
+    driveConnected
+      ? loadDriveFolder().catch(error => toast(describeError(error)))
+      : signIn('select_account')
+  );
+
+  $('connectDrive').addEventListener('click', () => signIn('select_account'));
+  $('switchGoogleAccount').addEventListener('click', () =>
+    signIn('select_account')
+  );
+  $('reconnectDrive').addEventListener('click', () => signIn(''));
+  $('playerReconnectDrive')?.addEventListener('click', () => signIn(''));
+  $('selectFolder').addEventListener('click', chooseFolder);
+
+  $('refreshDrive').addEventListener('click', () =>
+    driveConnected
+      ? loadDriveFolder().catch(error => toast(describeError(error)))
+      : signIn('')
+  );
+
+  $('disconnectDrive').addEventListener('click', signOut);
+  $('folderUp').addEventListener('click', () =>
+    goUpFolder().catch(error => toast(describeError(error)))
+  );
+
+  $('clearCompatCache')?.addEventListener('click', async () => {
+    try {
+      await clearAllConvertedCache();
+      toast('Local compatibility cache cleared.');
+    } catch (error) {
+      toast(`Could not clear cache: ${describeError(error)}`);
+    }
+  });
+
+  $('searchExpand').addEventListener('click', () => {
+    const wrap = $('topSearchWrap');
+    const opening = !wrap.classList.contains('expanded');
+    wrap.classList.toggle('expanded', opening);
+    $('searchExpand').classList.toggle('selected', opening);
+
+    if (opening) setTimeout(() => $('globalSearch').focus(), 180);
+    else $('globalSearch').value = '';
+  });
+
+  $('globalSearch').addEventListener('input', () => {
+    $('movieSearch').value = $('globalSearch').value;
+    renderAll();
+    if (
+      $('globalSearch').value.trim() &&
+      !$('page-movies').classList.contains('active')
+    ) {
+      setPage('movies');
+    }
+  });
+
+  $('addManual').addEventListener('click', () => {
+    const title = $('manualTitle').value.trim();
+    const url = $('manualUrl').value.trim();
+    const subtitle = $('manualVtt').value.trim();
+
+    if (!title || !/^https?:\/\//i.test(url)) {
+      return toast('Enter a title and valid direct video URL.');
+    }
+
+    let linkExtension = '';
+    try {
+      linkExtension = fileExtension(new URL(url).pathname);
+    } catch (_) { /* handled below */ }
+
+    if (!VIDEO_EXTENSIONS.has(linkExtension)) {
+      return toast('Supported formats only: MP4, MKV, MOV, WebM, AVI and M4V.');
+    }
+
+    manualMovies.push({
+      id: `manual-${
+        window.crypto?.randomUUID ? window.crypto.randomUUID() : Date.now()
+      }`,
+      title,
+      url,
+      subtitle: subtitle || null,
+      created: Date.now(),
+      source: 'Manual'
+    });
+
+    writeJSON('cp_manual', manualMovies);
+    $('manualTitle').value = $('manualUrl').value = $('manualVtt').value = '';
+
+    if (driveConnected && currentFolder()) loadDriveFolder();
+    else loadManualOnly();
+
+    toast('Movie added.');
+  });
+
+  function renderManual() {
+    const root = $('manualList');
+    root.replaceChildren();
+
+    manualMovies.forEach((movie, index) => {
+      const row = document.createElement('div');
+      row.style.cssText =
+        'display:flex;justify-content:space-between;gap:10px;align-items:center;padding:9px 0;border-top:1px solid #383838;font-size:12px';
+
+      const title = document.createElement('span');
+      title.textContent = movie.title;
+
+      const remove = document.createElement('button');
+      remove.className = 'cbtn';
+      remove.textContent = 'Remove';
+      remove.addEventListener('click', () => {
+        manualMovies.splice(index, 1);
+        writeJSON('cp_manual', manualMovies);
+        if (driveConnected && currentFolder()) loadDriveFolder();
+        else loadManualOnly();
+      });
+
+      row.append(title, remove);
+      root.appendChild(row);
+    });
+  }
+
+  // Clear playback data only after a deliberate press-and-hold.
+  const clearButton = $('clearHistory');
+  let holdTimer = null;
+  let holdComplete = false;
+
+  clearButton.addEventListener('pointerdown', () => {
+    holdComplete = false;
+    clearButton.classList.add('holding');
+
+    holdTimer = setTimeout(() => {
+      holdComplete = true;
+      clearButton.classList.remove('holding');
+      clearButton.classList.add('progressing');
+
+      Object.keys(localStorage)
+        .filter(key => key.startsWith('cp_pos_') || key === 'cp_history')
+        .forEach(key => localStorage.removeItem(key));
+
+      render();
+      toast('Playback positions and history cleared.');
+      setTimeout(() => clearButton.classList.remove('progressing'), 650);
+    }, 1600);
+  });
+
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(type =>
+    clearButton.addEventListener(type, () => {
+      clearTimeout(holdTimer);
+      clearButton.classList.remove('holding');
+    })
+  );
+
+  clearButton.addEventListener('click', event => {
+    event.preventDefault();
+    if (!holdComplete) {
+      toast('Press and hold for 1.6 seconds to confirm.');
+    }
+  });
+
+  // Original interface motion effects: animated navigation pill, magnetic buttons and card tilt.
+  const navRoot = $('nav');
+  const navPill = document.createElement('span');
+  navPill.className = 'nav-pill';
+  navRoot.prepend(navPill);
+
+  function moveNavPill() {
+    const active = navRoot.querySelector('button.active');
+    if (active) {
+      navPill.style.transform = `translateY(${active.offsetTop}px)`;
+      navPill.style.height = `${active.offsetHeight}px`;
+    }
+  }
+
+  window.addEventListener('resize', moveNavPill);
+
+  function showLibrarySkeleton() {
+    [
+      'homeContinue',
+      'homeRecent',
+      'homeMovies',
+      'allMovies',
+      'continueGrid',
+      'recentGrid'
+    ].forEach(id => {
+      const root = $(id);
+      if (!root) return;
+      root.replaceChildren();
+
+      for (let index = 0; index < 4; index++) {
+        const card = document.createElement('article');
+        card.className = 'movie-card skeleton-card';
+        card.innerHTML = '<div class="poster"></div><h3>Loading title</h3><p>Loading</p>';
+        root.appendChild(card);
+      }
+    });
+  }
+
+  function attachTilt() {
+    if (document.body.classList.contains('motion-off')) return;
+
+    document.querySelectorAll('.movie-card:not(.skeleton-card)').forEach(card => {
+      if (card.dataset.tiltBound) return;
+      card.dataset.tiltBound = '1';
+
+      card.addEventListener('pointermove', event => {
+        if (document.body.classList.contains('motion-off')) return;
+        const rect = card.getBoundingClientRect();
+        const x = (event.clientY - rect.top) / rect.height - 0.5;
+        const y = (event.clientX - rect.left) / rect.width - 0.5;
+        card.style.transform = `perspective(650px) rotateX(${-x * 5}deg) rotateY(${
+          y * 5
+        }deg) translateY(-2px)`;
+      });
+
+      card.addEventListener('pointerleave', () => {
+        card.style.transform = '';
+      });
+    });
+  }
+
+  function addButtonMotion(button) {
+    button.addEventListener('pointermove', event => {
+      if (document.body.classList.contains('motion-off')) return;
+      const rect = button.getBoundingClientRect();
+      button.style.transform = `translate(${
+        (event.clientX - rect.left - rect.width / 2) * 0.08
+      }px, ${(event.clientY - rect.top - rect.height / 2) * 0.1}px)`;
+    });
+
+    button.addEventListener('pointerleave', () => {
+      button.style.transform = '';
+    });
+
+    button.addEventListener('click', () => {
+      if (document.body.classList.contains('motion-off')) return;
+      button.classList.remove('progressing');
+      void button.offsetWidth;
+      button.classList.add('progressing');
+      setTimeout(() => button.classList.remove('progressing'), 650);
+    });
+  }
+
+  document.querySelectorAll('.primary').forEach(addButtonMotion);
+
+  const motionToggle = $('motionToggle');
+  motionToggle.checked = localStorage.getItem('cp_motion') !== 'off';
+
+  function applyMotion() {
+    document.body.classList.toggle('motion-off', !motionToggle.checked);
+    localStorage.setItem('cp_motion', motionToggle.checked ? 'on' : 'off');
+  }
+
+  motionToggle.addEventListener('change', applyMotion);
+  applyMotion();
+
+  document.addEventListener('keydown', event => {
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
+      return;
+    }
+
+    if (event.code === 'Space' && currentMovie) {
+      event.preventDefault();
+      video.paused ? video.play() : video.pause();
+    }
+
+    if (event.key === 'ArrowLeft' && currentMovie) {
+      video.currentTime = Math.max(0, video.currentTime - 10);
+    }
+
+    if (event.key === 'ArrowRight' && currentMovie && Number.isFinite(video.duration)) {
+      video.currentTime = Math.min(video.duration, video.currentTime + 10);
+    }
+
+    if (event.key.toLowerCase() === 'f' && currentMovie) $('fullscreen').click();
+    if (event.key.toLowerCase() === 'm' && currentMovie) $('mute').click();
+  });
+
+  window.addEventListener('beforeunload', () => {
+    savePosition();
+    cancelActiveConversion('Page closing.');
+    if (activeConvertedUrl) URL.revokeObjectURL(activeConvertedUrl);
+    ffmpegResourceUrls.forEach(url => URL.revokeObjectURL(url));
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') savePosition();
+  });
+
+  // Initial state and configuration status.
+  configReady();
+  renderFolderBrowser();
+  loadManualOnly();
+  updateCompatCacheStatus();
+  restoreSession();
 })();
