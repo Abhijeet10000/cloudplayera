@@ -799,6 +799,13 @@
     card.querySelector('h3').textContent = movie.title;
     card.querySelector('p').textContent = `${movie.source || 'Movie'}${isFavourite(movie) ? '  ♥' : ''}`;
     card.addEventListener('click', () => playMovie(movie));
+    const dlBtn = $('downloadMovieBtn');
+if (dlBtn) {
+  dlBtn.hidden = !currentMovie;
+  dlBtn.disabled = false;
+  dlBtn.textContent = '⬇ Download';
+  dlBtn.onclick = downloadCurrentMovie;
+}
     
     return card;
   }
