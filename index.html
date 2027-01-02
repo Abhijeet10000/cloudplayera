@@ -1,3 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0b0f">
+<meta name="author" content="Abhijeet Kate">
+<meta name="description" content="CloudPlayer — your personal cinema, streaming from your private Google Drive library.">
+<title>CloudPlayer — Your entertainment, anywhere</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="./styles.css?v=cp-stream-20270102">
+</head>
+<body>
+<div class="app">
+
+<!-- ══════════════════════════════════════════════════════════════
+     LEFT NAVIGATION
+     ══════════════════════════════════════════════════════════════ -->
+<aside class="sidebar" id="sidebar">
+  <div class="brand">
+    <div class="brandmark creator-mark" aria-label="AK">AK</div>
+    <div class="brand-text">Cloud<span>Player</span></div>
+  </div>
+
+  <div class="nav-label">Discover</div>
+  <nav class="nav" id="nav" aria-label="Primary">
+    <button class="active" data-page="home">
+      <span class="nav-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+      </span>Home
+    </button>
+    <button data-page="movies">
+      <span class="nav-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/></svg>
+      </span>Movies
+    </button>
+    <button data-page="continue">
+      <span class="nav-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>
+      </span>Continue Watching
+    </button>
+    <button data-page="recent">
+      <span class="nav-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8"/></svg>
+      </span>Recently Added
+    </button>
+    <button data-page="favourites">
+      <span class="nav-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20s-7-4.6-7-9.7A4.3 4.3 0 0 1 12 7a4.3 4.3 0 0 1 7 3.3C19 15.4 12 20 12 20Z"/></svg>
+      </span>Favourites
+    </button>
+    <button data-page="history">
+      <span class="nav-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1"/><path d="M3 4v4h4"/><path d="M12 8v4l3 2"/></svg>
+      </span>Playback History
+    </button>
+    <button data-page="settings">
+      <span class="nav-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+      </span>Settings
+    </button>
+  </nav>
+
+  <div class="sidebar-bottom">
+    <div class="creator-signature">
+      <span class="signature-kicker">A PERSONAL PROJECT BY</span>
+      <span class="signature-name"><span class="signature-initials">AK</span> ABHIJEET KATE</span>
+      <span class="signature-caption">Independent Digital Projects</span>
+    </div>
+    <div class="sidebar-note">
+      <span class="note-dot"></span> Personal cloud movie library
+    </div>
+  </div>
+</aside>
+
+<div class="backdrop" id="backdrop"></div>
+
+<!-- ══════════════════════════════════════════════════════════════
+     MAIN APP AREA
+     ══════════════════════════════════════════════════════════════ -->
+<main class="main">
+<header class="topbar">
+  <div class="top-left">
+    <button class="iconbtn mobile-menu" id="menuBtn" aria-label="Open menu">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+    </button>
+    <h1 id="topTitle">Home</h1>
+  </div>
+
+  <div class="top-right">
+    <div class="top-search-wrap" id="topSearchWrap">
+      <svg class="search-glyph" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="globalSearch" class="top-search" placeholder="Search movies…" aria-label="Search movies">
+      <kbd class="search-kbd">/</kbd>
+    </div>
+
+    <button class="iconbtn search-trigger" id="searchExpand" title="Search" aria-label="Expand search">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    </button>
+
+    <span class="status" id="cloudStatus"><i class="status-dot"></i>Ready</span>
+
+    <button class="iconbtn" id="refreshBtn" title="Refresh movie list" aria-label="Refresh movie list">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 4v4h-4"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="content">
+
+<!-- ── HOME ───────────────────────────────────────────────────── -->
+<section class="page active" id="page-home">
+  <div class="hero">
+    <div class="hero-glow"></div>
+    <div class="hero-copy">
+      <div class="eyebrow"><span class="eyebrow-dot"></span> YOUR PERSONAL CINEMA</div>
+      <h2>Your entertainment,<br><span class="hero-accent">anywhere.</span></h2>
+      <p>One place for your movie collection. Pick up where you left off, explore your library, and enjoy your videos on any screen.</p>
+      <div class="hero-actions">
+        <button class="primary" id="heroPlay">▶ &nbsp; Browse movies</button>
+        <button class="btn ghost" data-goto="continue">Resume watching</button>
+      </div>
+    </div>
+    <div class="hero-art" aria-hidden="true">
+      <div class="hero-reel"></div>
+    </div>
+  </div>
+
+  <div class="stats">
+    <div class="stat">
+      <div class="stat-icon">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16"/></svg>
+      </div>
+      <strong id="statMovies">0</strong>
+      <span>Movies in library</span>
+    </div>
+    <div class="stat">
+      <div class="stat-icon">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>
+      </div>
+      <strong id="statContinue">0</strong>
+      <span>In progress</span>
+    </div>
+    <div class="stat">
+      <div class="stat-icon">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v4M12 17v4M3 12h4M17 12h4"/></svg>
+      </div>
+      <strong id="statRecent">0</strong>
+      <span>Recently added</span>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head">
+      <h2>Continue Watching</h2>
+      <button class="text-btn" data-goto="continue">View all →</button>
+    </div>
+    <div class="grid" id="homeContinue"></div>
+  </div>
+
+  <div class="section">
+    <div class="section-head">
+      <h2>Recently Added</h2>
+      <button class="text-btn" data-goto="recent">View all →</button>
+    </div>
+    <div class="grid" id="homeRecent"></div>
+  </div>
+
+  <div class="section">
+    <div class="section-head">
+      <h2>Explore your library</h2>
+      <button class="text-btn" data-goto="movies">See all movies →</button>
+    </div>
+    <div class="grid" id="homeMovies"></div>
+  </div>
+</section>
+
+<!-- ── MOVIES ─────────────────────────────────────────────────── -->
+<section class="page" id="page-movies">
+  <div class="page-head">
+    <h2 class="page-title">Your Movies</h2>
+    <p class="page-sub">Browse and search your complete movie library.</p>
+  </div>
+
+  <div class="toolbar">
+    <div class="search-field">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input class="search" id="movieSearch" placeholder="Search movies by title…" autocomplete="off">
+    </div>
+    <select class="select" id="sortMovies" aria-label="Sort movies">
+      <option value="az">Title A–Z</option>
+      <option value="za">Title Z–A</option>
+      <option value="new">Recently added</option>
+    </select>
+  </div>
+
+  <div class="folder-browser" id="folderBrowser">
+    <span class="folder-crumb" id="folderCrumb">Choose a Google Drive folder in Settings</span>
+    <button class="cbtn" id="folderUp" disabled>↑ Up</button>
+    <div class="folder-list" id="folderList"></div>
+    <span class="folder-hint" id="folderHint">Folders inside your selected Drive folder will appear here.</span>
+  </div>
+
+  <div class="grid" id="allMovies"></div>
+</section>
+
+<!-- ── CONTINUE ───────────────────────────────────────────────── -->
+<section class="page" id="page-continue">
+  <div class="page-head">
+    <h2 class="page-title">Continue Watching</h2>
+    <p class="page-sub">Resume the movies you haven't finished.</p>
+  </div>
+  <div class="section"><div class="grid" id="continueGrid"></div></div>
+</section>
+
+<!-- ── RECENT ─────────────────────────────────────────────────── -->
+<section class="page" id="page-recent">
+  <div class="page-head">
+    <h2 class="page-title">Recently Added</h2>
+    <p class="page-sub">The latest videos discovered in your cloud library.</p>
+  </div>
+  <div class="section"><div class="grid" id="recentGrid"></div></div>
+</section>
+
+<!-- ── FAVOURITES ─────────────────────────────────────────────── -->
+<section class="page" id="page-favourites">
+  <div class="page-head">
+    <h2 class="page-title">Favourites</h2>
+    <p class="page-sub">Movies you have marked with a heart.</p>
+  </div>
+  <div class="section"><div class="grid" id="favouritesGrid"></div></div>
+</section>
+
+<!-- ── HISTORY ────────────────────────────────────────────────── -->
+<section class="page" id="page-history">
+  <div class="page-head">
+    <h2 class="page-title">Playback History</h2>
+    <p class="page-sub">Movies you have recently opened on this browser.</p>
+  </div>
+  <div class="section"><div class="grid" id="historyGrid"></div></div>
+</section>
+
 <!-- ── PLAYER ─────────────────────────────────────────────────── -->
 <section class="page" id="page-player">
   <div class="player-layout">
@@ -213,3 +457,147 @@
 
   </div>
 </section>
+
+<!-- ── SETTINGS ───────────────────────────────────────────────── -->
+<section class="page" id="page-settings">
+  <div class="page-head">
+    <h2 class="page-title">Settings</h2>
+    <p class="page-sub">Connect your private Google Drive library and adjust playback preferences.</p>
+  </div>
+
+  <div class="settings-card">
+    <div class="card-head">
+      <div class="card-icon">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+      </div>
+      <h3>Private Google Drive connection</h3>
+    </div>
+    <p>Sign in with an authorised Google account. CloudPlayer reads the selected Drive folder directly in your browser. Video bytes travel from Google Drive to your browser; no Netlify Function or video proxy is used.</p>
+
+    <div class="drive-status-row">
+      <div>
+        <strong id="driveAccountStatus" role="status" aria-live="polite">Not connected</strong>
+        <small id="selectedFolderLabel">No Movies folder selected</small>
+      </div>
+      <span class="status" id="driveConfigStatus">Checking configuration…</span>
+    </div>
+
+    <div class="reconnect-banner" id="reconnectBanner">
+      <span>Your Google session expired. Reconnect to continue playback.</span>
+      <button class="primary" id="reconnectDrive">Reconnect / Refresh Session</button>
+    </div>
+
+    <div class="settings-actions">
+      <button class="primary" id="connectDrive">Sign in with Google</button>
+      <button class="btn" id="selectFolder">Choose / Change Movies Folder</button>
+      <button class="btn" id="refreshDrive">Refresh Movies</button>
+      <button class="btn danger" id="disconnectDrive">Disconnect</button>
+    </div>
+
+    <p id="driveHelp" class="help-text">Use the built-in CloudPlayer Drive browser to browse My Drive or Shared with me and choose a Movies folder. Supported video extensions: MP4, MKV, MOV, WebM, AVI and M4V. CloudPlayer streams natively whenever your browser supports the codecs, automatically switches to the Range-based Streaming Engine for large multi-GB MKV/AC-3/E-AC-3 files with live audio language switching (no 1.8 GB limit), and keeps FFmpeg.wasm as a fallback for small legacy files.</p>
+  </div>
+
+  <div class="settings-card">
+    <div class="card-head">
+      <div class="card-icon">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg>
+      </div>
+      <h3>Manual movie links</h3>
+    </div>
+    <p>For quick testing, add a direct video URL. An optional WebVTT (.vtt) subtitle URL can be attached. Links are saved only in this browser.</p>
+
+    <div class="field">
+      <label for="manualTitle">Movie title</label>
+      <input id="manualTitle" placeholder="Movie title">
+    </div>
+    <div class="field">
+      <label for="manualUrl">Direct video URL (.mp4, .mkv, .mov, .webm, .avi, .m4v)</label>
+      <input id="manualUrl" placeholder="https://example.com/movie.mp4">
+    </div>
+    <div class="field">
+      <label for="manualVtt">Subtitle URL (optional .vtt)</label>
+      <input id="manualVtt" placeholder="https://example.com/movie.vtt">
+    </div>
+
+    <div class="settings-actions">
+      <button class="primary" id="addManual">Add movie</button>
+    </div>
+
+    <div id="manualList" class="manual-list"></div>
+  </div>
+
+  <div class="settings-card">
+    <div class="card-head">
+      <div class="card-icon">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+      </div>
+      <h3>Interface preferences</h3>
+    </div>
+    <p>Choose whether to enable the playful interface motion effects.</p>
+    <label class="motion-toggle">
+      <input type="checkbox" id="motionToggle" checked>
+      <span class="toggle-track"><span class="toggle-knob"></span></span>
+      <span>Enable interface animations</span>
+    </label>
+  </div>
+
+  <div class="settings-card">
+    <div class="card-head">
+      <div class="card-icon">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>
+      </div>
+      <h3>Playback data &amp; compatibility cache</h3>
+    </div>
+    <p>Playback positions and recent viewing history are stored in localStorage. Converted/remuxed compatibility copies are saved in IndexedDB so repeat playback starts without converting again.</p>
+
+    <div class="drive-status-row">
+      <div>
+        <strong id="compatCacheStatus">Checking local cache…</strong>
+        <small id="compatCacheDetail">Used only for files that needed compatibility conversion</small>
+      </div>
+      <button class="btn" id="clearCompatCache" type="button">Clear cache</button>
+    </div>
+
+    <div class="settings-actions">
+      <button class="btn danger hold-btn" id="clearHistory">
+        <span>Hold to clear playback history</span><i class="hold-fill"></i>
+      </button>
+    </div>
+  </div>
+
+  <div class="settings-card about">
+    <div class="card-head">
+      <div class="card-icon">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
+      </div>
+      <h3>About CloudPlayer</h3>
+    </div>
+    <p>Personal media player by Abhijeet Kate. Hosted as a static website on GitHub Pages. Google Drive delivers your private movie files directly to your browser.</p>
+    <div class="about-signature">
+      <span class="about-monogram">AK</span>
+      <span><strong>Created by Abhijeet Kate</strong><small>Independent Digital Projects</small></span>
+    </div>
+  </div>
+</section>
+
+</div><!-- /.content -->
+</main>
+</div><!-- /.app -->
+
+<!-- ══ TOAST ══════════════════════════════════════════════════════ -->
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<!-- ══ AUTH BLOCKED ═══════════════════════════════════════════════ -->
+<div class="auth-blocked" id="unauthorisedScreen" hidden role="alertdialog" aria-modal="true" aria-labelledby="blockedTitle">
+  <div class="auth-blocked-card">
+    <div class="brandmark">AK</div>
+    <h1 id="blockedTitle">Unauthorised account</h1>
+    <p>This Google account is not on the CloudPlayer authorised email list. Sign in with an approved Gmail address to continue.</p>
+    <button class="primary" id="switchGoogleAccount">Sign in with another Google account</button>
+  </div>
+</div>
+
+<script src="./config.js"></script>
+<script src="./app.js?v=cp-stream-20270102e" defer></script>
+</body>
+</html>
