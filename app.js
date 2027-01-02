@@ -450,7 +450,6 @@
     const readDone = idbTransactionDone(readTx);
     const records = await idbRequestResult(readTx.objectStore(CONVERTED_CACHE_META_STORE).getAll());
     await readDone;
-
     const sorted = records
       .filter(r => r.key !== excludeKey)
       .sort((a, b) => (Number(a.lastUsed) || 0) - (Number(b.lastUsed) || 0));
