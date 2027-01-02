@@ -2207,6 +2207,8 @@ function stopSwKeepAlive() {
       clearSession();
       clearTimeout(refreshTimer);
 stopSwKeepAlive();
+      clearTimeout(refreshTimer);
+stopSwKeepAlive();
       const shownEmail = user.email || 'unknown account';
       const reason = !user.email_verified
         ? `Google reports ${shownEmail} is not email-verified.`
@@ -3100,6 +3102,7 @@ stopSwKeepAlive();
       driveConnected = true;
       enforceFolderForAccount();
       await sendTokenToWorker();
+      scheduleTokenRefresh();
       setDriveStatus(`Connected as ${accountEmail}`, true);
 
       if (folderId) await loadDriveFolder();
@@ -3766,10 +3769,12 @@ stopSwKeepAlive();
 
   video.addEventListener('play', () => {
     if (!usingStreamPlayer) $('playPause').textContent = 'Ⅱ';
+    startSwKeepAlive();
   });
 
   video.addEventListener('pause', () => {
     if (!usingStreamPlayer) $('playPause').textContent = '▶';
+    stopSwKeepAlive();
   });
 
   $('back10').addEventListener('click', () => mediaSkip(-10));
