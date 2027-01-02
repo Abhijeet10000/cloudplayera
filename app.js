@@ -107,6 +107,7 @@ function scheduleTokenRefresh() {
       saveSession();
       await sendTokenToWorker();
       scheduleTokenRefresh();
+      scheduleTokenRefresh();
     } catch (_) {
       // If silent refresh fails (e.g., browser blocked 3rd-party cookie),
       // don't kill playback immediately; wait for a real 401.
@@ -2138,6 +2139,8 @@ function stopSwKeepAlive() {
       } catch (_) { /* Best effort revoke. */ }
 
       clearSession();
+      clearTimeout(refreshTimer);
+stopSwKeepAlive();
       const shownEmail = user.email || 'unknown account';
       const reason = !user.email_verified
         ? `Google reports ${shownEmail} is not email-verified.`
@@ -3346,11 +3349,13 @@ function stopSwKeepAlive() {
         if (activeStreamPlayer !== player) return;
         $('playPause').textContent = 'Ⅱ';
         showLoading(false);
+        startSwKeepAlive();
       },
       onPause: () => {
         if (activeStreamPlayer !== player) return;
         $('playPause').textContent = '▶';
         savePosition(true);
+        stopSwKeepAlive();
       },
       onEnded: () => {
         if (activeStreamPlayer !== player) return;
