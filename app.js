@@ -91,6 +91,38 @@
   let tokenExpiry = 0;
   let refreshTimer = null;
 let swKeepAliveTimer = null;
+let authRefreshPromise = null;
+
+function scheduleTokenRefresh() {
+  clearTimeout(refreshTimer);
+  if (!token || !tokenExpiry) return;
+  const delay = Math.max(60000, tokenExpiry - Date.now() - 5 * 60 * 1000);
+  refreshTimer = setTimeout(async () => {
+    if (!driveConnected) return;
+    try {
+      const res = await requestGoogleToken('');
+      token = res.access_token;
+      tokenExpiry = Date.now() + (Number(res.expires_in) || 3600) * 1000;
+      saveSession();
+      await sendTokenToWorker();
+      scheduleTokenRefresh();
+    } catch (_) {}
+  }, delay);
+}
+
+function startSwKeepAlive() {
+  stopSwKeepAlive();
+  swKeepAliveTimer = setInterval(() => {
+    if (token && tokenExpiry > Date.now() + 10000) sendTokenToWorker();
+  }, 25000);
+}
+
+function stopSwKeepAlive() {
+  clearInterval(swKeepAliveTimer);
+  swKeepAliveTimer = null;
+}
+  let refreshTimer = null;
+let swKeepAliveTimer = null;
 
 function scheduleTokenRefresh() {
   clearTimeout(refreshTimer);
@@ -2085,6 +2117,40 @@ function stopSwKeepAlive() {
     } else if (data.type === 'CP_STREAM_AUTH_REQUIRED') {
       recordStreamEvent(data);
       savePosition();
+
+      const fileId = data.fileId;
+      if (token && tokenExpiry > Date.now() + 30000) {
+        sendTokenToWorker();
+        return;
+      }
+
+      if (!authRefreshPromise) {
+        authRefreshPromise = (async () => {
+          try {
+            const res = await requestGoogleToken('');
+            token = res.access_token;
+            tokenExpiry = Date.now() + (Number(res.expires_in) || 3600) * 1000;
+            driveConnected = true;
+            saveSession();
+            await sendTokenToWorker();
+            scheduleTokenRefresh();
+            $('reconnectBanner').classList.remove('show');
+            $('playerReconnectBanner')?.classList.remove('show');
+            if (currentMovie && (!fileId || currentMovie.driveId === fileId)) {
+              showLoading(false);
+            }
+            return true;
+          } catch (_) {
+            return false;
+          } finally {
+            authRefreshPromise = null;
+          }
+        })();
+      }
+
+      const refreshed = await authRefreshPromise;
+      if (refreshed) return;
+
       pendingResumeOnReconnect = Boolean(currentMovie?.driveId);
       token = '';
       tokenExpiry = 0;
@@ -2094,7 +2160,7 @@ function stopSwKeepAlive() {
       clearWorkerToken();
       setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
       toast('Google session expired. Reconnect to continue playback.');
-      if (currentMovie && (!data.fileId || currentMovie.driveId === data.fileId)) {
+      if (currentMovie && (!fileId || currentMovie.driveId === fileId)) {
         cancelActiveConversion('Session expired.');
         showPlaybackFailure(
           currentMovie,
