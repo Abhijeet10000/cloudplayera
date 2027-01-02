@@ -90,77 +90,37 @@
   let token = '';
   let tokenExpiry = 0;
   let refreshTimer = null;
-let swKeepAliveTimer = null;
-let authRefreshPromise = null;
+  let swKeepAliveTimer = null;
+  let authRefreshPromise = null;
 
-function scheduleTokenRefresh() {
-  clearTimeout(refreshTimer);
-  if (!token || !tokenExpiry) return;
-  const delay = Math.max(60000, tokenExpiry - Date.now() - 5 * 60 * 1000);
-  refreshTimer = setTimeout(async () => {
-    if (!driveConnected) return;
-    try {
-      const res = await requestGoogleToken('');
-      token = res.access_token;
-      tokenExpiry = Date.now() + (Number(res.expires_in) || 3600) * 1000;
-      saveSession();
-      await sendTokenToWorker();
-      scheduleTokenRefresh();
-    } catch (_) {}
-  }, delay);
-}
+  function scheduleTokenRefresh() {
+    clearTimeout(refreshTimer);
+    if (!token || !tokenExpiry) return;
+    const delay = Math.max(60000, tokenExpiry - Date.now() - 5 * 60 * 1000);
+    refreshTimer = setTimeout(async () => {
+      if (!driveConnected) return;
+      try {
+        const res = await requestGoogleToken('');
+        token = res.access_token;
+        tokenExpiry = Date.now() + (Number(res.expires_in) || 3600) * 1000;
+        saveSession();
+        await sendTokenToWorker();
+        scheduleTokenRefresh();
+      } catch (_) {}
+    }, delay);
+  }
 
-function startSwKeepAlive() {
-  stopSwKeepAlive();
-  swKeepAliveTimer = setInterval(() => {
-    if (token && tokenExpiry > Date.now() + 10000) sendTokenToWorker();
-  }, 25000);
-}
+  function startSwKeepAlive() {
+    stopSwKeepAlive();
+    swKeepAliveTimer = setInterval(() => {
+      if (token && tokenExpiry > Date.now() + 10000) sendTokenToWorker();
+    }, 25000);
+  }
 
-function stopSwKeepAlive() {
-  clearInterval(swKeepAliveTimer);
-  swKeepAliveTimer = null;
-}
-  let refreshTimer = null;
-let swKeepAliveTimer = null;
-
-function scheduleTokenRefresh() {
-  clearTimeout(refreshTimer);
-  if (!token || !tokenExpiry) return;
-
-  // Silently refresh 5 minutes before expiry
-  const refreshInMs = Math.max(60000, tokenExpiry - Date.now() - 5 * 60 * 1000);
-  refreshTimer = setTimeout(async () => {
-    if (!driveConnected) return;
-    try {
-      const response = await requestGoogleToken(''); // silent refresh (no popup)
-      token = response.access_token;
-      tokenExpiry = Date.now() + (Number(response.expires_in) || 3600) * 1000;
-      saveSession();
-      await sendTokenToWorker();
-      scheduleTokenRefresh();
-      scheduleTokenRefresh();
-    } catch (_) {
-      // If silent refresh fails (e.g., browser blocked 3rd-party cookie),
-      // don't kill playback immediately; wait for a real 401.
-    }
-  }, refreshInMs);
-}
-
-function startSwKeepAlive() {
-  stopSwKeepAlive();
-  // Ping sw.js every 25 seconds while playing so Chrome doesn't terminate it
-  swKeepAliveTimer = setInterval(() => {
-    if (token && tokenExpiry > Date.now() + 10000) {
-      sendTokenToWorker();
-    }
-  }, 25000);
-}
-
-function stopSwKeepAlive() {
-  clearInterval(swKeepAliveTimer);
-  swKeepAliveTimer = null;
-}
+  function stopSwKeepAlive() {
+    clearInterval(swKeepAliveTimer);
+    swKeepAliveTimer = null;
+  }
   let accountEmail = '';
   let driveConnected = false;
   let tokenClient = null;
@@ -1441,7 +1401,7 @@ function stopSwKeepAlive() {
       return Boolean(video.canPlayType('video/mp4; codecs="vp09.00.10.08"'));
     }
     if (c === 'av1' || c === 'av01') {
-      return Boolean(video.canPlayType('video/mp4; codecs="av01.0.05M.08"'));
+      return Boolean(video.canPlayType('video/mp4; codecs="av01.00.05M.08"'));
     }
     return false;
   }
@@ -2102,7 +2062,7 @@ function stopSwKeepAlive() {
     } catch (_) { /* ignore */ }
   }
 
-  navigator.serviceWorker?.addEventListener('message', event => {
+  navigator.serviceWorker?.addEventListener('message', async event => {
     const data = event.data || {};
 
     if (data.type === 'CP_GET_TOKEN') {
@@ -2205,10 +2165,6 @@ function stopSwKeepAlive() {
       } catch (_) { /* Best effort revoke. */ }
 
       clearSession();
-      clearTimeout(refreshTimer);
-stopSwKeepAlive();
-      clearTimeout(refreshTimer);
-stopSwKeepAlive();
       const shownEmail = user.email || 'unknown account';
       const reason = !user.email_verified
         ? `Google reports ${shownEmail} is not email-verified.`
@@ -2237,6 +2193,8 @@ stopSwKeepAlive();
   }
 
   function clearSession() {
+    clearTimeout(refreshTimer);
+    stopSwKeepAlive();
     token = '';
     tokenExpiry = 0;
     accountEmail = '';
@@ -2309,10 +2267,7 @@ stopSwKeepAlive();
       $('unauthorisedScreen').hidden = true;
       saveSession();
       await sendTokenToWorker();
-      saveSession();
-      await sendTokenToWorker();
       scheduleTokenRefresh();
-      setDriveStatus(`Connected as ${accountEmail}`, true);
       setDriveStatus(`Connected as ${accountEmail}`, true);
       $('reconnectBanner').classList.remove('show');
       $('playerReconnectBanner')?.classList.remove('show');
@@ -4371,3 +4326,4 @@ stopSwKeepAlive();
   updateCompatCacheStatus();
   restoreSession();
 })();
+```[cite: 2]
