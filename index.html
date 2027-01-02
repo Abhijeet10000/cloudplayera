@@ -596,6 +596,40 @@
     <button class="primary" id="switchGoogleAccount">Sign in with another Google account</button>
   </div>
 </div>
+     <!-- ══ AUTH BLOCKED ═══════════════════════════════════════════════ -->
+<div class="auth-blocked" id="unauthorisedScreen" hidden role="alertdialog" aria-modal="true" aria-labelledby="blockedTitle">
+  <div class="auth-blocked-card">
+    <div class="brandmark">AK</div>
+    <h1 id="blockedTitle">Unauthorised account</h1>
+    <p>This Google account is not on the CloudPlayer authorised email list. Sign in with an approved Gmail address to continue.</p>
+    <button class="primary" id="switchGoogleAccount">Sign in with another Google account</button>
+  </div>
+</div>
+
+<!-- ══ PRE-PLAY DETAIL SHEET ══════════════════════════════════════ -->
+<div class="detail-sheet" id="detailSheet" hidden>
+  <div class="detail-backdrop" id="detailBackdrop"></div>
+  <div class="detail-card" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+    <button class="detail-close" id="detailClose" aria-label="Close">✕</button>
+    <div class="detail-art" id="detailArt"></div>
+    <div class="detail-info">
+      <div class="eyebrow"><span class="eyebrow-dot"></span> READY TO PLAY</div>
+      <h2 id="detailTitle"></h2>
+      <p id="detailMeta"></p>
+      <div class="detail-actions">
+        <button class="primary" id="detailPlay">▶ Play</button>
+        <button class="btn" id="detailResume" hidden>▶ Resume</button>
+        <button class="btn" id="detailFav">♡ Favourite</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="./config.js"></script>
+<script src="./app.js?v=cp-stream-20270102e" defer></script>
+<script src="./player-overlay.js" defer></script>
+</body>
+</html>
 
 <script src="./config.js"></script>
 <script src="./app.js?v=cp-stream-20270102e" defer></script>
