@@ -89,6 +89,9 @@
   let favourites = readJSON('cp_favourites', []);
   let token = '';
   let tokenExpiry = 0;
+  let refreshTimer = null;
+  let swKeepAliveTimer = null;
+  let authRefreshPromise = null;
   let accountEmail = '';
   let driveConnected = false;
   let tokenClient = null;
@@ -105,6 +108,35 @@
   if (!Array.isArray(folderStack)) folderStack = [];
   if (folderId && !folderStack.length) {
     folderStack = [{ id: folderId, name: folderId === 'root' ? 'My Drive' : 'Movies' }];
+  }
+
+  function scheduleTokenRefresh() {
+    clearTimeout(refreshTimer);
+    if (!token || !tokenExpiry) return;
+    const delay = Math.max(60000, tokenExpiry - Date.now() - 5 * 60 * 1000);
+    refreshTimer = setTimeout(async () => {
+      if (!driveConnected) return;
+      try {
+        const res = await requestGoogleToken('');
+        token = res.access_token;
+        tokenExpiry = Date.now() + (Number(res.expires_in) || 3600) * 1000;
+        saveSession();
+        await sendTokenToWorker();
+        scheduleTokenRefresh();
+      } catch (_) {}
+    }, delay);
+  }
+
+  function startSwKeepAlive() {
+    stopSwKeepAlive();
+    swKeepAliveTimer = setInterval(() => {
+      if (token && tokenExpiry > Date.now() + 10000) sendTokenToWorker();
+    }, 25000);
+  }
+
+  function stopSwKeepAlive() {
+    clearInterval(swKeepAliveTimer);
+    swKeepAliveTimer = null;
   }
 
   function readJSON(key, fallback) {
@@ -1369,7 +1401,7 @@
       return Boolean(video.canPlayType('video/mp4; codecs="vp09.00.10.08"'));
     }
     if (c === 'av1' || c === 'av01') {
-      return Boolean(video.canPlayType('video/mp4; codecs="av01.0.05M.08"'));
+      return Boolean(video.canPlayType('video/mp4; codecs="av01.00.05M.08"'));
     }
     return false;
   }
@@ -1508,21 +1540,11 @@
      ======================================================================== */
   async function downloadMovieForConversion(movie, signal, knownSize = 0) {
     const estBytes = Number(knownSize) || Number(movie.size) || 0;
-    const estMiB = estBytes / (1024 * 1024);
 
     if (estBytes > MAX_CONVERSION_BYTES) {
       throw new Error(
         `This file is ${formatBytes(estBytes)} (over 1.8 GB). Browser conversion may exceed WebAssembly memory limits.`
       );
-    }
-
-    if (
-      estMiB > CONFIRM_CONVERSION_MB &&
-      !window.confirm(
-        `This file is ${Math.round(estMiB)} MB. Browser compatibility processing can use substantial memory and may be slow. Continue?`
-      )
-    ) {
-      throw new Error('Compatibility conversion was cancelled.');
     }
 
     const cancelAction = [{ label: 'Cancel', onClick: () => cancelCurrentPlaybackAction() }];
@@ -1620,17 +1642,6 @@
 
     if (!blob.size) {
       throw new Error('Google Drive returned an empty video file.');
-    }
-
-    const sizeMiB = blob.size / (1024 * 1024);
-    if (
-      !estBytes &&
-      sizeMiB > CONFIRM_CONVERSION_MB &&
-      !window.confirm(
-        `This video is ${Math.round(sizeMiB)} MB. Browser conversion can use substantial memory and may be slow. Continue?`
-      )
-    ) {
-      throw new Error('Compatibility conversion was cancelled.');
     }
 
     const originalName = String(movie.name || movie.title || 'cloudplayer-video')
@@ -2030,7 +2041,7 @@
     } catch (_) { /* ignore */ }
   }
 
-  navigator.serviceWorker?.addEventListener('message', event => {
+  navigator.serviceWorker?.addEventListener('message', async event => {
     const data = event.data || {};
 
     if (data.type === 'CP_GET_TOKEN') {
@@ -2045,6 +2056,40 @@
     } else if (data.type === 'CP_STREAM_AUTH_REQUIRED') {
       recordStreamEvent(data);
       savePosition();
+
+      const fileId = data.fileId;
+      if (token && tokenExpiry > Date.now() + 30000) {
+        sendTokenToWorker();
+        return;
+      }
+
+      if (!authRefreshPromise) {
+        authRefreshPromise = (async () => {
+          try {
+            const res = await requestGoogleToken('');
+            token = res.access_token;
+            tokenExpiry = Date.now() + (Number(res.expires_in) || 3600) * 1000;
+            driveConnected = true;
+            saveSession();
+            await sendTokenToWorker();
+            scheduleTokenRefresh();
+            $('reconnectBanner').classList.remove('show');
+            $('playerReconnectBanner')?.classList.remove('show');
+            if (currentMovie && (!fileId || currentMovie.driveId === fileId)) {
+              showLoading(false);
+            }
+            return true;
+          } catch (_) {
+            return false;
+          } finally {
+            authRefreshPromise = null;
+          }
+        })();
+      }
+
+      const refreshed = await authRefreshPromise;
+      if (refreshed) return;
+
       pendingResumeOnReconnect = Boolean(currentMovie?.driveId);
       token = '';
       tokenExpiry = 0;
@@ -2054,7 +2099,7 @@
       clearWorkerToken();
       setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
       toast('Google session expired. Reconnect to continue playback.');
-      if (currentMovie && (!data.fileId || currentMovie.driveId === data.fileId)) {
+      if (currentMovie && (!fileId || currentMovie.driveId === fileId)) {
         cancelActiveConversion('Session expired.');
         showPlaybackFailure(
           currentMovie,
@@ -2127,6 +2172,8 @@
   }
 
   function clearSession() {
+    clearTimeout(refreshTimer);
+    stopSwKeepAlive();
     token = '';
     tokenExpiry = 0;
     accountEmail = '';
@@ -2199,6 +2246,7 @@
       $('unauthorisedScreen').hidden = true;
       saveSession();
       await sendTokenToWorker();
+      scheduleTokenRefresh();
       setDriveStatus(`Connected as ${accountEmail}`, true);
       $('reconnectBanner').classList.remove('show');
       $('playerReconnectBanner')?.classList.remove('show');
@@ -2992,6 +3040,7 @@
       driveConnected = true;
       enforceFolderForAccount();
       await sendTokenToWorker();
+      scheduleTokenRefresh();
       setDriveStatus(`Connected as ${accountEmail}`, true);
 
       if (folderId) await loadDriveFolder();
@@ -3307,11 +3356,13 @@
         if (activeStreamPlayer !== player) return;
         $('playPause').textContent = 'Ⅱ';
         showLoading(false);
+        startSwKeepAlive();
       },
       onPause: () => {
         if (activeStreamPlayer !== player) return;
         $('playPause').textContent = '▶';
         savePosition(true);
+        stopSwKeepAlive();
       },
       onEnded: () => {
         if (activeStreamPlayer !== player) return;
@@ -3656,10 +3707,12 @@
 
   video.addEventListener('play', () => {
     if (!usingStreamPlayer) $('playPause').textContent = 'Ⅱ';
+    startSwKeepAlive();
   });
 
   video.addEventListener('pause', () => {
     if (!usingStreamPlayer) $('playPause').textContent = '▶';
+    stopSwKeepAlive();
   });
 
   $('back10').addEventListener('click', () => mediaSkip(-10));
@@ -4252,3 +4305,4 @@
   updateCompatCacheStatus();
   restoreSession();
 })();
+```[cite: 6]
