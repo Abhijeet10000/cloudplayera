@@ -4516,4 +4516,9 @@
   loadManualOnly();
   updateCompatCacheStatus();
   restoreSession();
+    /* Expose a lookup for the detail sheet (player-overlay.js) */
+  window.__cpFindMovie = function(title){
+    return movies.find(m => (m.title || '') === title) || null;
+  };
+  window.playMovie = playMovie;
 })();
