@@ -7,6 +7,10 @@ window.CONFIG = Object.freeze({
   ALLOWED_EMAILS: [
     "abhijeetkate1924@gmail.com"
   ],
+  
+  ALLOWED_EMAILS: [
+  "sunitakate1984@gmail.com"
+],
 
   MOVIES_FOLDER_ID: ""
 });
