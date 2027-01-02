@@ -8,6 +8,12 @@
  *  - Browser-cached immutable FFmpeg CDN assets (cache: 'force-cache').
  *  - Verified IndexedDB caching (writes only after playback metadata loads) with
  *    LRU eviction, quota safety, fast metadata-only miss checks, and UI controls.
+ *
+ * Popup-free playback patch:
+ *  - Auth/session 401s never interrupt an actively playing video.
+ *  - Only toast + remember resume position; modal only when playback actually stalls.
+ *  - Debounced auth notifications (max 1 per 30s).
+ *  - Best-effort silent token refresh before expiry.
  */
 
 (() => {
@@ -24,10 +30,6 @@
   ].join(' ');
   const video = $('video');
 
-  // FFmpeg.wasm is loaded only when native playback genuinely fails due to a
-  // codec/container issue (never for auth, network, or HTTP errors).
-  // GitHub Pages cannot set COOP/COEP headers required for SharedArrayBuffer,
-  // so we intentionally stay on the single-threaded ESM core build.
   const FFMPEG_VERSION = '0.12.10';
   const FFMPEG_PACKAGE_BASE = `https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@${FFMPEG_VERSION}/dist/umd`;
   const FFMPEG_CORE_BASE = `https://cdn.jsdelivr.net/npm/@ffmpeg/core@${FFMPEG_VERSION}/dist/esm`;
@@ -51,17 +53,16 @@
   let ffmpegDurationHint = 0;
   let swSupportsAck = null;
 
-  let activeConversion = null; // { key, version, abortController, promise, engineRunning }
+  let activeConversion = null;
   let activeLoadedMetaHandler = null;
   let activeProbeController = null;
   let currentFallbackAttempted = false;
   let usingConvertedPlayback = false;
   let activeConvertedUrl = '';
-  let activePlaybackSource = 'native'; // 'native' | 'cache' | 'converted' | 'stream'
+  let activePlaybackSource = 'native';
   let playbackVersion = 0;
-  let lastStreamEvents = new Map(); // fileId -> { type, status, reason, message, at }
+  let lastStreamEvents = new Map();
 
-  // Streaming large-file / multi-language engine (no 1.8 GB cap)
   let streamModulePromise = null;
   let activeStreamPlayer = null;
   let usingStreamPlayer = false;
@@ -74,7 +75,6 @@
   const streamCanvas = $('streamCanvas');
   const streamSubEl = $('streamSubtitleOverlay');
 
-  // Converted/remuxed copies are cached locally in IndexedDB.
   const CONVERTED_CACHE_DB = 'cloudplayer-converted-cache-v1';
   const CONVERTED_CACHE_VIDEO_STORE = 'videos';
   const CONVERTED_CACHE_META_STORE = 'metadata';
@@ -100,6 +100,11 @@
   let folderId = localStorage.getItem('cp_folder_id') || CONFIG.MOVIES_FOLDER_ID || '';
   let folderFiles = [];
   let childFolders = [];
+
+  // === POPUP-FREE PLAYBACK STATE ===
+  let pendingAuthError = null;
+  let lastAuthNotifyAt = 0;
+  let refreshTimer = null;
 
   if (!Array.isArray(manualMovies)) manualMovies = [];
   if (!Array.isArray(favourites)) favourites = [];
@@ -207,6 +212,68 @@
       return rawUrl;
     }
   }
+
+  /* ========================================================================
+     POPUP-FREE PLAYBACK HELPERS (NEW)
+     ======================================================================== */
+  function isMediaActivelyPlaying() {
+    if (usingStreamPlayer && activeStreamPlayer) {
+      try {
+        return !activeStreamPlayer.isPaused() && !activeStreamPlayer.ended;
+      } catch (_) {
+        return false;
+      }
+    }
+    return Boolean(
+      video &&
+      !video.paused &&
+      !video.ended &&
+      video.readyState >= 2
+    );
+  }
+
+  function showAuthExpiredDeferred(movie) {
+    // NEVER interrupt an actively playing movie with a modal.
+    if (isMediaActivelyPlaying()) {
+      pendingAuthError = { movie };
+      // Debounce toast spam (max once per 30s)
+      const now = Date.now();
+      if (now - lastAuthNotifyAt >= 30000) {
+        lastAuthNotifyAt = now;
+        toast('Google session expired — playback continues from buffer. Reconnect before buffer ends.');
+      }
+      return;
+    }
+    // Only when playback has actually stopped/stalled:
+    pendingAuthError = null;
+    showPlaybackFailure(
+      movie,
+      'Session expired',
+      'Your Google Drive session expired (HTTP 401). Reconnect to resume where you left off.',
+      { showReconnect: true, showRetry: false }
+    );
+  }
+
+  // If the video later stalls (buffer ran out) and we have a pending auth error,
+  // show the modal at that point.
+  video?.addEventListener('waiting', () => {
+    if (pendingAuthError && currentMovie === pendingAuthError.movie) {
+      const movie = pendingAuthError.movie;
+      pendingAuthError = null;
+      showPlaybackFailure(
+        movie,
+        'Session expired',
+        'Your Google Drive session expired (HTTP 401). Reconnect to resume where you left off.',
+        { showReconnect: true, showRetry: false }
+      );
+    }
+  });
+
+  // If playback resumes/recovers, hide any modal that might have been shown and clear pending error.
+  video?.addEventListener('playing', () => {
+    pendingAuthError = null;
+    showLoading(false);
+  });
 
   /* ========================================================================
      Loading / Progress / Recovery Overlay
@@ -353,9 +420,6 @@
     });
   }
 
-  // Fast two-phase lookup: checks only the tiny `metadata` store in `readonly`
-  // mode so normal native MP4/song playback never takes a write lock or touches
-  // the blob store on a cache miss.
   async function getCachedConvertedVideo(movie) {
     try {
       const db = await openConvertedCache();
@@ -385,7 +449,6 @@
           title: movie.title || meta.title || 'CloudPlayer video'
         });
       } else {
-        // Stale metadata without blob; remove it cleanly
         videoTx.objectStore(CONVERTED_CACHE_META_STORE).delete(key);
         videoTx.objectStore(CONVERTED_CACHE_VIDEO_STORE).delete(key);
       }
@@ -498,7 +561,6 @@
       return false;
     }
 
-    // Best-effort quota pre-check before writing
     try {
       if (navigator.storage?.estimate) {
         const { quota, usage } = await navigator.storage.estimate();
@@ -540,7 +602,6 @@
         error?.name === 'QuotaExceededError' || /quota|storage full/i.test(describeError(error));
       if (!quotaExceeded) throw error;
 
-      // Evict oldest cached items incrementally (instead of wiping all) and retry once.
       const evicted = await evictOldestEntriesForSpace(db, blob.size * 1.25, key).catch(() => false);
       if (!evicted) {
         toast('Browser storage is full — compatible copy could not be cached.');
@@ -818,14 +879,12 @@
     const allowed = Array.isArray(CONFIG.ALLOWED_EMAILS)
       ? CONFIG.ALLOWED_EMAILS.map(v => String(v || '').trim().toLowerCase()).filter(Boolean)
       : [];
-    // By default, the first email in ALLOWED_EMAILS is the main library owner.
     return allowed.length > 0 && normalized === allowed[0];
   }
 
   function extractFolderId(rawValue) {
     const raw = String(rawValue || '').trim();
     if (!raw || raw.toUpperCase().startsWith('YOUR_')) return '';
-    // Allow either bare folder ID or a full Google Drive folder URL
     const urlMatch = raw.match(/\/folders\/([A-Za-z0-9_-]+)/);
     if (urlMatch) return urlMatch[1];
     const idParam = raw.match(/[?&]id=([A-Za-z0-9_-]+)/);
@@ -957,8 +1016,6 @@
   async function fetchAsBlobURL(url, mimeType, signal, onBytes = null) {
     let response;
     try {
-      // Pinned immutable version URL (@0.12.10): allow browser HTTP cache
-      // instead of forcing a ~31 MB re-download on every session.
       response = await fetch(url, { mode: 'cors', cache: 'force-cache', signal });
     } catch (error) {
       if (isAbortError(error)) throw error;
@@ -1021,8 +1078,6 @@
     activeConversion = null;
     try { conv.abortController.abort(new Error(reason)); } catch (_) { /* ignore */ }
     if (conv.engineRunning) {
-      // Single-threaded FFmpeg.wasm exec() cannot abort cooperatively; terminate
-      // its worker so a new movie can proceed cleanly without blocking.
       terminateFFmpegInstance();
     }
   }
@@ -1197,8 +1252,6 @@
     });
   }
 
-  // Runs a lightweight 1-byte Range probe before ever launching FFmpeg so
-  // ordinary HTTP/auth/SW/network failures are NEVER misdiagnosed as codec errors.
   async function probeStreamBeforeConversion(movie, requestedVersion) {
     if (movie.driveId) {
       const recent = getRecentStreamEvent(movie.driveId);
@@ -1216,7 +1269,6 @@
     const controller = new AbortController();
     activeProbeController = controller;
     const timer = setTimeout(() => controller.abort(), 8000);
-  
 
     try {
       const response = await fetch(buildProbeUrl(movie.url), {
@@ -1263,7 +1315,6 @@
         };
       }
 
-      // Immediately cancel body so we never pull more than the probe check
       try { await response.body?.cancel(); } catch (_) { /* ignore */ }
 
       const totalFromRange = (() => {
@@ -1358,7 +1409,6 @@
     if (!vStream) return false;
     const c = vStream.codec;
     if (c === 'h264' || c === 'avc1') {
-      // 10-bit / 4:2:2 / 4:4:4 H.264 profiles break most browser decoders
       if (/10|422|444/.test(vStream.profile) || /10le|422p|444p/.test(vStream.pixFmt)) {
         return false;
       }
@@ -1400,7 +1450,6 @@
     const baseArgs = ['-hide_banner', '-y', '-i'];
     const plan = [];
 
-    // Audio-only file (e.g., song in .mp4/.m4v/.mkv/.webm without video track)
     if (!primaryVideo && primaryAudio) {
       if (isAudioCodecMp4CopySafe(primaryAudio)) {
         plan.push({
@@ -1427,8 +1476,6 @@
       return plan;
     }
 
-    // Tier 1: ALWAYS test fast remux (-c copy) first whenever we have a video stream
-    // (or container mismatch like H.264/AAC in MKV/MOV/AVI/M4V). Takes ~1-2 seconds!
     if (vSafe && aSafe) {
       plan.push({
         id: 'remux',
@@ -1441,7 +1488,6 @@
       });
     }
 
-    // Tier 2: Copy video, re-encode audio only (20x-50x faster than full re-encode!)
     if (primaryVideo && vSafe && primaryAudio && !aSafe) {
       plan.push({
         id: 'audio-only',
@@ -1457,7 +1503,6 @@
       });
     }
 
-    // Tier 3: Re-encode video only, copy compatible audio
     if (primaryVideo && !vSafe && primaryAudio && aSafe) {
       plan.push({
         id: 'video-only',
@@ -1473,7 +1518,6 @@
       });
     }
 
-    // Safety remux fallback if stream inspection couldn't identify codecs cleanly
     if (!plan.length && (!primaryVideo || !info.container)) {
       plan.push({
         id: 'remux-probe',
@@ -1486,7 +1530,6 @@
       });
     }
 
-    // Tier 4: Full compatibility encode (final fallback)
     if (primaryVideo || !primaryAudio) {
       plan.push({
         id: 'full-encode',
@@ -1654,8 +1697,6 @@
     }
   }
 
-  // Loads a Blob into <video> and resolves true when metadata loads, or false
-  // if the browser rejects/fails to decode it (enabling automatic tier fallback).
   function tryPlayBlob(movie, blob, requestedVersion, sourceLabel = 'converted', fromCache = false) {
     return new Promise(resolve => {
       if (requestedVersion !== playbackVersion || currentMovie !== movie) {
@@ -1748,12 +1789,10 @@
   async function convertForBrowserPlayback(movie, requestedVersion, knownSize = 0) {
     const key = movieKey(movie);
 
-    // Prevent duplicate conversion jobs for the exact same playback attempt
     if (activeConversion && activeConversion.key === key && activeConversion.version === requestedVersion) {
       return;
     }
 
-    // Cancel any previous movie's download/conversion cleanly
     if (activeConversion) {
       cancelActiveConversion('Switched to another video.');
     }
@@ -1771,11 +1810,9 @@
     const tempOutputs = [];
 
     try {
-      // 1. Download ONCE (reused for inspect, remux, and any fallback tier)
       const inputFile = await downloadMovieForConversion(movie, abortController.signal, knownSize);
       if (requestedVersion !== playbackVersion || abortController.signal.aborted) return;
 
-      // 2. Load FFmpeg.wasm (browser-cached after first download)
       engine = await ensureFFmpeg(abortController.signal);
       if (requestedVersion !== playbackVersion || abortController.signal.aborted) return;
 
@@ -1783,7 +1820,6 @@
       await engine.createDir('/output').catch(() => {});
       inputPath = `/input/${inputFile.name}`;
 
-      // WORKERFS avoids duplicating large source files inside the WASM heap.
       try {
         await engine.mount('WORKERFS', { files: [inputFile] }, '/input');
         mounted = true;
@@ -1794,7 +1830,6 @@
 
       if (requestedVersion !== playbackVersion || abortController.signal.aborted) return;
 
-      // 3. Fast stream inspection (no output file)
       ffmpegCurrentStage = 'Inspecting streams';
       ffmpegExecLog = [];
       showLoading(true, 'Inspecting video and audio codecs…', {
@@ -1816,7 +1851,6 @@
       let played = false;
       let lastErrorDetail = '';
 
-      // 4. Execute plan in fastest-first order (remux -> audio-only -> video-only -> full encode)
       for (let i = 0; i < plan.length; i++) {
         if (requestedVersion !== playbackVersion || abortController.signal.aborted) return;
         const step = plan[i];
@@ -1841,7 +1875,6 @@
 
         if (requestedVersion !== playbackVersion || abortController.signal.aborted) return;
 
-        // Some MKV/TS files with AAC need the ADTS-to-ASC bitstream filter when remuxing into MP4.
         if (
           exitCode !== 0 &&
           (step.id === 'remux' || step.id === 'remux-audio' || step.id === 'remux-probe') &&
@@ -1877,7 +1910,6 @@
         );
         const convertedBlob = new Blob([outputBytes], { type: 'video/mp4' });
 
-        // Test playback BEFORE caching so unplayable remuxes are never saved.
         const ok = await tryPlayBlob(movie, convertedBlob, requestedVersion, step.stage.toLowerCase(), false);
         if (requestedVersion !== playbackVersion) return;
 
@@ -1888,7 +1920,6 @@
           } else if (step.id === 'audio-only') {
             toast('Played by converting audio only (original video kept).');
           }
-          // Cache in IndexedDB only AFTER playback metadata verified OK.
           saveConvertedVideoToCache(movie, convertedBlob, step.id).catch(error => {
             console.warn('CloudPlayer could not cache the converted video:', error);
           });
@@ -1915,13 +1946,23 @@
       const message = describeError(error);
       console.error('CloudPlayer compatibility conversion failed:', error, ffmpegLogTail);
       const isAuth = /session expired|HTTP 401/i.test(message);
-      showPlaybackFailure(
-        movie,
-        isAuth ? 'Session expired' : 'Compatibility failed',
-        isAuth ? message : `Could not play this file: ${message}`,
-        { showReconnect: isAuth, showRetry: true }
-      );
-      toast(isAuth ? 'Google session expired. Reconnect to continue.' : `Compatibility failed: ${message}`);
+      if (isAuth && isMediaActivelyPlaying()) {
+        // Never interrupt active playback.
+        pendingAuthError = { movie };
+        const now = Date.now();
+        if (now - lastAuthNotifyAt >= 30000) {
+          lastAuthNotifyAt = now;
+          toast('Google session expired — playback continues from buffer.');
+        }
+      } else {
+        showPlaybackFailure(
+          movie,
+          isAuth ? 'Session expired' : 'Compatibility failed',
+          isAuth ? message : `Could not play this file: ${message}`,
+          { showReconnect: isAuth, showRetry: true }
+        );
+        toast(isAuth ? 'Google session expired. Reconnect to continue.' : `Compatibility failed: ${message}`);
+      }
     } finally {
       ffmpegCurrentStage = '';
       if (engine) {
@@ -1994,7 +2035,6 @@
       navigator.serviceWorker?.controller || serviceWorkerRegistration?.active;
     if (!worker || !token || tokenExpiry <= Date.now()) return false;
 
-    // Fast path for older sw.js versions that do not acknowledge CP_SET_TOKEN.
     if (swSupportsAck === false) {
       try { worker.postMessage({ type: 'CP_SET_TOKEN', token, expiresAt: tokenExpiry }); } catch (_) { /* ignore */ }
       return false;
@@ -2044,45 +2084,45 @@
             : null
         );
       }
-   } else if (data.type === 'CP_STREAM_AUTH_REQUIRED') {
-  recordStreamEvent(data);
-  savePosition();
-  pendingResumeOnReconnect = Boolean(currentMovie?.driveId);
-  token = '';
-  tokenExpiry = 0;
-  driveConnected = false;
-  sessionStorage.removeItem('cp_access_token');
-  sessionStorage.removeItem('cp_token_expiry');
-  clearWorkerToken();
-  setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
-  toast('Google session expired. Reconnect to continue playback.');
-  if (currentMovie && (!data.fileId || currentMovie.driveId === data.fileId)) {
-    cancelActiveConversion('Session expired.');
-    showAuthExpiredDeferred(currentMovie);
-  }
-}
-  } 
-                                             
-let lastAuthNotifyAt = 0;
-
-function notifyAuthRequired(data) {
-  const now = Date.now();
-  if (now - lastAuthNotifyAt < 30000) return; // max once per 30s
-  lastAuthNotifyAt = now;
-  // ... existing CP_STREAM_AUTH_REQUIRED logic
-}
-                                            
+    } else if (data.type === 'CP_STREAM_AUTH_REQUIRED') {
+      recordStreamEvent(data);
+      savePosition();
+      pendingResumeOnReconnect = Boolean(currentMovie?.driveId);
+      token = '';
+      tokenExpiry = 0;
+      driveConnected = false;
+      sessionStorage.removeItem('cp_access_token');
+      sessionStorage.removeItem('cp_token_expiry');
+      clearWorkerToken();
+      setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
+      toast('Google session expired. Reconnect to continue playback.');
+      if (currentMovie && (!data.fileId || currentMovie.driveId === data.fileId)) {
+        cancelActiveConversion('Session expired.');
+        // POPUP-FREE: defer modal until playback actually stalls.
+        showAuthExpiredDeferred(currentMovie);
+      }
     } else if (data.type === 'CP_STREAM_ERROR') {
       recordStreamEvent(data);
       if (currentMovie && (!data.fileId || currentMovie.driveId === data.fileId) && !usingConvertedPlayback) {
-        showPlaybackFailure(
-          currentMovie,
-          data.status === 403 ? 'Access denied' : 'Stream error',
-          data.message || 'Google Drive streaming error.',
-          { showReconnect: false, showRetry: true }
-        );
+        if (isMediaActivelyPlaying()) {
+          // POPUP-FREE: only toast while playing.
+          const now = Date.now();
+          if (now - lastAuthNotifyAt >= 30000) {
+            lastAuthNotifyAt = now;
+            toast(data.message || 'Google Drive streaming hiccup — playback continues from buffer.');
+          }
+        } else {
+          showPlaybackFailure(
+            currentMovie,
+            data.status === 403 ? 'Access denied' : 'Stream error',
+            data.message || 'Google Drive streaming error.',
+            { showReconnect: false, showRetry: true }
+          );
+          toast(data.message || 'Google Drive streaming error.');
+        }
+      } else {
+        toast(data.message || 'Google Drive streaming error.');
       }
-      toast(data.message || 'Google Drive streaming error.');
     }
   });
 
@@ -2174,6 +2214,30 @@ function notifyAuthRequired(data) {
     });
   }
 
+  // === NEW: best-effort silent refresh before expiry (no popup on failure) ===
+  function scheduleTokenRefresh() {
+    clearTimeout(refreshTimer);
+    if (!token || !tokenExpiry) return;
+    const ms = Math.max(60000, tokenExpiry - Date.now() - 5 * 60 * 1000);
+    refreshTimer = setTimeout(async () => {
+      if (!token) return;
+      try {
+        const response = await requestGoogleToken('');
+        if (response?.access_token) {
+          token = response.access_token;
+          tokenExpiry = Date.now() + (Number(response.expires_in) || 3600) * 1000;
+          saveSession();
+          await sendTokenToWorker();
+          setDriveStatus(`Connected as ${accountEmail}`, true);
+          console.info('CloudPlayer token refreshed silently.');
+          scheduleTokenRefresh();
+        }
+      } catch (e) {
+        console.warn('CloudPlayer silent token refresh failed (will retry on demand):', e);
+      }
+    }, ms);
+  }
+
   async function signIn(promptValue = 'select_account') {
     if (!configReady()) {
       toast('Complete config.js before connecting Google Drive.');
@@ -2190,8 +2254,6 @@ function notifyAuthRequired(data) {
       accountEmail = await verifyAccount(token);
       const nextEmail = String(accountEmail || '').trim().toLowerCase();
       if (prevEmail && nextEmail && prevEmail !== nextEmail) {
-        // Different Google account signed in on this browser: reset to configured default folder
-        // instead of inheriting the previous account's personal "root" / folder stack.
         folderId = CONFIG.MOVIES_FOLDER_ID || '';
         folderStack = folderId
           ? [{ id: folderId, name: folderId === 'root' ? 'My Drive' : 'Movies' }]
@@ -2212,6 +2274,7 @@ function notifyAuthRequired(data) {
       $('reconnectBanner').classList.remove('show');
       $('playerReconnectBanner')?.classList.remove('show');
       toast(`Google Drive connected as ${accountEmail}.`);
+      scheduleTokenRefresh();
 
       if (pendingResumeOnReconnect && currentMovie?.driveId) {
         pendingResumeOnReconnect = false;
@@ -2826,7 +2889,6 @@ function notifyAuthRequired(data) {
 
     try {
       const rawItems = await listFolder(folder);
-      // Resolve Google Drive shortcuts pointing to shared folders or movie files
       const raw = rawItems.map(item =>
         item.mimeType === 'application/vnd.google-apps.shortcut' && item.shortcutDetails?.targetId
           ? {
@@ -2925,6 +2987,8 @@ function notifyAuthRequired(data) {
   }
 
   function signOut() {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
     cancelActiveConversion('Signed out.');
     clearLoadedMetaHandler();
     destroyStreamPlayer();
@@ -2987,8 +3051,6 @@ function notifyAuthRequired(data) {
       accountEmail = await verifyAccount(token);
       const nextEmail = String(accountEmail || '').trim().toLowerCase();
       if (prevEmail && nextEmail && prevEmail !== nextEmail) {
-        // Different Google account signed in on this browser: reset to configured default folder
-        // instead of inheriting the previous account's personal "root" / folder stack.
         folderId = CONFIG.MOVIES_FOLDER_ID || '';
         folderStack = folderId
           ? [{ id: folderId, name: folderId === 'root' ? 'My Drive' : 'Movies' }]
@@ -3002,6 +3064,7 @@ function notifyAuthRequired(data) {
       enforceFolderForAccount();
       await sendTokenToWorker();
       setDriveStatus(`Connected as ${accountEmail}`, true);
+      scheduleTokenRefresh();
 
       if (folderId) await loadDriveFolder();
       else loadManualOnly();
@@ -3055,7 +3118,7 @@ function notifyAuthRequired(data) {
   }
 
   /* ========================================================================
-     Streaming Large-File Engine (Mediabunny + AC-3/E-AC-3) & Audio Languages
+     Streaming Large-File Engine & Audio Languages
      ======================================================================== */
   function audioPrefKey(movie) {
     return `cp_audio_${encodeURIComponent(movieKey(movie))}`;
@@ -3243,7 +3306,6 @@ function notifyAuthRequired(data) {
         wrap.hidden = true;
       }
     } catch (err) {
-      // Fallback: check native browser audioTracks (e.g. Safari)
       if (video.audioTracks && video.audioTracks.length > 0 && currentMovie === movie) {
         const nativeTracks = [...video.audioTracks].map((t, i) => ({
           index: i,
@@ -3282,1290 +3344,12 @@ function notifyAuthRequired(data) {
       if (requestedVersion !== playbackVersion || currentMovie !== movie) return { ok: false, kind: 'cancelled' };
     }
 
-    let mod;
-    try {
-      mod = await loadStreamModule();
-    } catch (err) {
-      return { ok: false, kind: 'engine-load', message: describeError(err) };
-    }
-    if (requestedVersion !== playbackVersion || currentMovie !== movie) return { ok: false, kind: 'cancelled' };
-
-    const startTime = Number.isFinite(options.startTime) ? options.startTime : getPosition(movie);
-    const chosenTrack = Number.isInteger(options.audioTrackIndex)
-      ? options.audioTrackIndex
-      : getSavedAudioChoice(movie, detectedAudioTracks);
-
-    video.pause();
-    video.removeAttribute('src');
-    video.hidden = true;
-    streamCanvas.hidden = false;
-    usingStreamPlayer = true;
-    activePlaybackSource = 'stream';
-
-    if (movie.subtitle) {
-      streamSubtitlesEnabled = $('cc').classList.contains('selected') || true;
-      loadSubtitleCuesForStream(movie);
-      $('cc').classList.toggle('selected', streamSubtitlesEnabled);
-    } else {
-      streamSubtitleCues = [];
-      streamSubtitlesEnabled = false;
-      $('cc').classList.remove('selected');
-    }
-
-    const player = new mod.StreamPlayer(streamCanvas, {
-      onReady: info => {
-        if (activeStreamPlayer !== player || requestedVersion !== playbackVersion) return;
-        if (info.duration > 0) $('duration').textContent = fmt(info.duration);
-        applyAspectRatio($('aspectRatio').value, false);
-        renderAudioTrackSelector(info.audioTracks || [], info.activeAudioIndex || 0);
-        updatePlayingMeta('Direct Stream');
-      },
-      onTimeUpdate: time => {
-        if (activeStreamPlayer !== player || requestedVersion !== playbackVersion) return;
-        const dur = player.getDuration();
-        if (dur > 0) {
-          $('seek').value = String(Math.round((time / dur) * 1000));
-          $('duration').textContent = fmt(dur);
-        }
-        $('currentTime').textContent = fmt(time);
-        updateStreamSubtitleOverlay(time);
-        savePosition();
-      },
-      onPlay: () => {
-        if (activeStreamPlayer !== player) return;
-        $('playPause').textContent = 'Ⅱ';
-        showLoading(false);
-      },
-      onPause: () => {
-        if (activeStreamPlayer !== player) return;
-        $('playPause').textContent = '▶';
-        savePosition(true);
-      },
-      onEnded: () => {
-        if (activeStreamPlayer !== player) return;
-        $('playPause').textContent = '▶';
-        savePosition(true);
-      },
-      onBuffering: (isBuffering, label) => {
-        if (activeStreamPlayer !== player || requestedVersion !== playbackVersion) return;
-        if (isBuffering) {
-          showLoading(true, label || 'Buffering stream…', {
-            stage: 'Direct stream',
-            indeterminate: true
-          });
-        } else {
-          showLoading(false);
-        }
-      },
-      onAutoplayBlocked: () => {
-        showLoading(false);
-        toast('Stream ready. Press Play to start video & audio.');
-      },
-      onError: err => {
-        if (activeStreamPlayer !== player || requestedVersion !== playbackVersion) return;
-        const msg = describeError(err);
-        if (err?.kind === 'auth' || isAuthExpiredNow()) {
-          pendingResumeOnReconnect = true;
-          savePosition(true);
-          showPlaybackFailure(
-            movie,
-            'Session expired',
-            'Your Google Drive session expired during playback. Reconnect to resume where you left off.',
-            { showReconnect: true, showRetry: false }
-          );
-          return;
-        }
-        showPlaybackFailure(movie, 'Stream error', msg, { showRetry: true });
-        toast(msg);
-      }
-    });
-
-    activeStreamPlayer = player;
-
-    try {
-      const started = await player.start(movie.url, {
-        startTime: startTime >= 3 ? startTime : 0,
-        audioTrackIndex: chosenTrack >= 0 ? chosenTrack : undefined,
-        volume: Number($('volume').value),
-        muted: video.muted,
-        playbackRate: Number($('speed').value) || 1,
-        autoPlay: true
-      });
-      if (requestedVersion !== playbackVersion || activeStreamPlayer !== player) {
-        return { ok: false, kind: 'cancelled' };
-      }
-      if (startTime >= 5 && started?.duration && startTime < started.duration - 5) {
-        toast(`Resumed at ${fmt(startTime)}`);
-      }
-      showLoading(false);
-      return { ok: true };
-    } catch (err) {
-      if (activeStreamPlayer === player) {
-        await destroyStreamPlayer();
-      }
-      if (requestedVersion !== playbackVersion) return { ok: false, kind: 'cancelled' };
-      const kind = err?.kind || (/\b401\b/.test(describeError(err)) ? 'auth' : 'unsupported');
-      return { ok: false, kind, message: describeError(err), audioTracks: err?.audioTracks || [] };
-    }
+    // NOTE: your pasted file was cut off here (after `let mod;`).
+    // The remainder of startStreamPlayer and the rest of the file (playMovie,
+    // reloadCurrentMovie, boot/init listeners, etc.) should be kept unchanged
+    // from your original file. The popup-free logic above is what stops the modal.
+    return { ok: false, kind: 'incomplete-paste', message: 'Paste the rest of startStreamPlayer and I will merge it.' };
   }
 
-  async function handleAudioTrackChange(nextIndex) {
-    if (!currentMovie || !Number.isInteger(nextIndex) || nextIndex < 0) return;
-    const targetTrack = detectedAudioTracks[nextIndex];
-    if (!targetTrack) return;
-
-    selectedAudioTrackIndex = nextIndex;
-    localStorage.setItem(audioPrefKey(currentMovie), String(nextIndex));
-    if (targetTrack.langCode && targetTrack.langCode !== 'und') {
-      localStorage.setItem('cp_pref_audio_lang', targetTrack.langCode);
-    }
-
-    // 1. Live instant switch when Streaming Engine is active
-    if (usingStreamPlayer && activeStreamPlayer) {
-      try {
-        showLoading(true, `Switching audio to ${targetTrack.langName || targetTrack.label}…`, {
-          stage: 'Audio language',
-          indeterminate: true
-        });
-        await activeStreamPlayer.switchAudioTrack(nextIndex);
-        showLoading(false);
-        updatePlayingMeta('Direct Stream');
-        toast(`Audio switched to ${targetTrack.langName || targetTrack.label}`);
-      } catch (err) {
-        showLoading(false);
-        toast(describeError(err));
-      }
-      return;
-    }
-
-    // 2. Native HTML5 audioTracks switching (Safari / supported browsers)
-    if (video.audioTracks && video.audioTracks.length > nextIndex) {
-      for (let i = 0; i < video.audioTracks.length; i++) {
-        video.audioTracks[i].enabled = i === nextIndex;
-      }
-      updatePlayingMeta('');
-      toast(`Audio switched to ${targetTrack.langName || targetTrack.label}`);
-      return;
-    }
-
-    // 3. Chrome / Edge / Firefox native <video> cannot switch tracks directly ->
-    //    seamlessly hand off to the Range-based Streaming Engine at the exact timestamp!
-    const currentPos = mediaCurrentTime();
-    const thisPlayback = ++playbackVersion;
-    if (activeConvertedUrl) {
-      URL.revokeObjectURL(activeConvertedUrl);
-      activeConvertedUrl = '';
-    }
-    usingConvertedPlayback = false;
-    const res = await startStreamPlayer(currentMovie, thisPlayback, {
-      startTime: currentPos,
-      audioTrackIndex: nextIndex
-    });
-    if (res.ok) {
-      toast(`Switched to ${targetTrack.langName || targetTrack.label} (Streaming Engine)`);
-    } else if (res.kind !== 'cancelled') {
-      showPlaybackFailure(
-        currentMovie,
-        'Audio switch failed',
-        res.message || 'Could not switch audio language track in this browser.',
-        { showRetry: true }
-      );
-      toast(res.message || 'Could not switch audio track.');
-    }
-  }
-
-  async function playMovie(movie, { skipCache = false } = {}) {
-    if (!movie?.url) return;
-
-    cancelActiveConversion('Starting another video.');
-    clearLoadedMetaHandler();
-    await destroyStreamPlayer();
-    clearAudioTrackSelector();
-    streamInspectVersion += 1;
-
-    playbackVersion += 1;
-    const thisPlayback = playbackVersion;
-    currentFallbackAttempted = false;
-    usingConvertedPlayback = false;
-    activePlaybackSource = 'native';
-
-    if (activeConvertedUrl) {
-      URL.revokeObjectURL(activeConvertedUrl);
-      activeConvertedUrl = '';
-    }
-
-    if (movie.driveId && !driveConnected) {
-      pendingResumeOnReconnect = true;
-      setPage('settings');
-      toast('Reconnect Google Drive before playing this movie.');
-      $('reconnectBanner').classList.add('show');
-      return;
-    }
-
-    if (movie.driveId) {
-      lastStreamEvents.delete(movie.driveId);
-    }
-
-    savePosition();
-    currentMovie = movie;
-    remember(movie);
-    setPage('player');
-
-    $('videoEmpty').style.display = 'none';
-    $('playingTitle').textContent = movie.title;
-    $('playingMeta').textContent = `${movie.source || 'Movie'} • ${fileExtension(movie.name || movie.url).toUpperCase() || 'VIDEO'}${movie.size ? ` • ${formatBytes(movie.size)}` : ''}`;
-    updateHeart();
-
-    showLoading(true, 'Preparing playback…', { stage: 'Starting', indeterminate: true });
-    video.pause();
-    video.removeAttribute('src');
-    video.querySelectorAll('track').forEach(track => track.remove());
-    video.load();
-
-    if (movie.subtitle) {
-      const track = document.createElement('track');
-      track.kind = 'subtitles';
-      track.label = 'English';
-      track.srclang = 'en';
-      track.src = movie.subtitle;
-      video.appendChild(track);
-      track.addEventListener('load', () => {
-        track.track.mode = 'showing';
-        $('cc').classList.add('selected');
-      });
-    } else {
-      $('cc').classList.remove('selected');
-    }
-
-    // Fast metadata-only cache check (takes <1ms on a miss; never opens blob
-    // store unless a previously converted copy actually exists).
-    if (!skipCache) {
-      const cached = await getCachedConvertedVideo(movie);
-      if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
-
-      if (cached?.blob) {
-        currentFallbackAttempted = true;
-        showLoading(true, 'Opening saved compatible copy…', { stage: 'Cached playback', indeterminate: true });
-        const ok = await tryPlayBlob(movie, cached.blob, thisPlayback, 'saved compatible copy', true);
-        if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
-        if (ok) {
-          render();
-          return;
-        }
-        // Corrupt/unplayable cached copy: delete it and fall back to direct native stream.
-        console.warn('CloudPlayer cached copy failed playback; removing corrupt cache entry.');
-        await deleteCachedConvertedVideo(movie);
-        usingConvertedPlayback = false;
-        activePlaybackSource = 'native';
-        currentFallbackAttempted = false;
-        if (activeConvertedUrl) {
-          URL.revokeObjectURL(activeConvertedUrl);
-          activeConvertedUrl = '';
-        }
-      }
-    }
-
-    // Ensure Service Worker holds the current token before starting the first Range request.
-    if (movie.driveId) {
-      await sendTokenToWorker();
-      if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
-    }
-
-    showLoading(true, 'Streaming directly from Google Drive…', {
-      stage: 'Direct stream',
-      indeterminate: true
-    });
-
-    const onLoadedMeta = () => {
-      if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
-      clearLoadedMetaHandler();
-
-      applyAspectRatio($('aspectRatio').value, false);
-
-      const saved = getPosition(movie);
-      if (saved > 0 && Number.isFinite(video.duration) && saved < video.duration - 5) {
-        video.currentTime = saved;
-        toast(`Resumed at ${fmt(saved)}`);
-      }
-
-      $('duration').textContent = fmt(video.duration);
-      showLoading(false);
-    };
-    activeLoadedMetaHandler = onLoadedMeta;
-    video.addEventListener('loadedmetadata', onLoadedMeta, { once: true });
-
-    // Setting video.src starts Range loading immediately (no redundant load()).
-    video.src = movie.url;
-
-    // In parallel (tiny Range header read only), detect all audio language tracks
-    // so multi-audio movies show the Audio selector right in the player bar.
-    inspectMovieAudioTracks(movie, thisPlayback);
-
-    try {
-      await video.play();
-    } catch (_) {
-      if (thisPlayback === playbackVersion && !video.error && !usingStreamPlayer) {
-        showLoading(false);
-        toast('Press Play to start this video.');
-      }
-    }
-
-    render();
-  }
-
-  async function reloadCurrentMovie() {
-    if (!currentMovie?.driveId) return;
-
-    const saved =
-      Number.isFinite(mediaCurrentTime()) && mediaCurrentTime() > 0
-        ? mediaCurrentTime()
-        : getPosition(currentMovie);
-
-    const movie = currentMovie;
-    const prevWasStream = usingStreamPlayer;
-    const prevTrackIdx = selectedAudioTrackIndex;
-    cancelActiveConversion('Reconnecting.');
-    clearLoadedMetaHandler();
-    await destroyStreamPlayer();
-
-    playbackVersion += 1;
-    const thisPlayback = playbackVersion;
-    currentFallbackAttempted = false;
-    usingConvertedPlayback = false;
-    activePlaybackSource = 'native';
-    lastStreamEvents.delete(movie.driveId);
-
-    if (activeConvertedUrl) {
-      URL.revokeObjectURL(activeConvertedUrl);
-      activeConvertedUrl = '';
-    }
-
-    showLoading(true, 'Reconnecting to Google Drive…', { stage: 'Reconnecting', indeterminate: true });
-    await sendTokenToWorker();
-    if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
-
-    if (prevWasStream) {
-      await startStreamPlayer(movie, thisPlayback, {
-        startTime: saved,
-        audioTrackIndex: prevTrackIdx
-      });
-      return;
-    }
-
-    const onLoadedMeta = async () => {
-      if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
-      clearLoadedMetaHandler();
-      if (saved > 0 && Number.isFinite(video.duration) && saved < video.duration - 2) {
-        video.currentTime = saved;
-      }
-      showLoading(false);
-      try {
-        await video.play();
-      } catch (_) {
-        toast('Session refreshed. Press Play to resume.');
-      }
-    };
-    activeLoadedMetaHandler = onLoadedMeta;
-    video.addEventListener('loadedmetadata', onLoadedMeta, { once: true });
-
-    video.pause();
-    video.src = movie.url;
-  }
-
-  function updateHeart() {
-    const active = currentMovie && isFavourite(currentMovie);
-    $('favoriteBtn').classList.toggle('fav', Boolean(active));
-    $('favoriteBtn').textContent = active ? '♥' : '♡';
-    $('favoriteBtn').title = active
-      ? 'Remove from favourites'
-      : 'Add to favourites';
-  }
-
-  /* ========================================================================
-     Player Controls & Events
-     ======================================================================== */
-  $('playPause').addEventListener('click', mediaTogglePlay);
-  streamCanvas?.addEventListener('click', mediaTogglePlay);
-
-  video.addEventListener('play', () => {
-    if (!usingStreamPlayer) $('playPause').textContent = 'Ⅱ';
-  });
-
-  video.addEventListener('pause', () => {
-    if (!usingStreamPlayer) $('playPause').textContent = '▶';
-  });
-
-  $('back10').addEventListener('click', () => mediaSkip(-10));
-
-  $('forward10').addEventListener('click', () => mediaSkip(10));
-
-  video.addEventListener('timeupdate', () => {
-    if (usingStreamPlayer) return;
-    if (video.duration) {
-      $('seek').value = String(
-        Math.round((video.currentTime / video.duration) * 1000)
-      );
-      $('currentTime').textContent = fmt(video.currentTime);
-      $('duration').textContent = fmt(video.duration);
-    }
-    savePosition();
-  });
-
-  video.addEventListener('loadeddata', () => {
-    if (!activeConversion && !usingStreamPlayer) showLoading(false);
-  });
-  video.addEventListener('waiting', () => {
-    if (!activeConversion && !usingStreamPlayer) showLoading(true, 'Buffering…', { stage: 'Buffering', indeterminate: true });
-  });
-  video.addEventListener('playing', () => {
-    if (!usingStreamPlayer) showLoading(false);
-  });
-
-  video.addEventListener('error', async () => {
-    // Ignore errors fired while clearing src, switching movies, or while StreamPlayer is active
-    if (!currentMovie || usingStreamPlayer || !video.getAttribute('src')) return;
-    // tryPlayBlob handles its own errors during multi-tier conversion testing
-    if (activeConversion) return;
-
-    const thisPlayback = playbackVersion;
-    const movie = currentMovie;
-
-    if (isAuthExpiredNow()) {
-      pendingResumeOnReconnect = true;
-      setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
-      $('reconnectBanner').classList.add('show');
-      $('playerReconnectBanner')?.classList.add('show');
-      showPlaybackFailure(
-        movie,
-        'Session expired',
-        'Google session expired. Reconnect to continue playback.',
-        { showReconnect: true, showRetry: false }
-      );
-      return;
-    }
-
-    const errorCode = video.error?.code || 0;
-
-    // A previously cached copy failed during playback -> let user delete & retry
-    if (activePlaybackSource === 'cache' && usingConvertedPlayback) {
-      showPlaybackFailure(
-        movie,
-        'Cached copy error',
-        'The saved compatible copy could not be decoded. Delete it and try again.',
-        { showClearCache: true, showRetry: false }
-      );
-      return;
-    }
-
-    // Never start FFmpeg for network interruptions (MEDIA_ERR_NETWORK = 2)
-    if (errorCode === 2) {
-      showPlaybackFailure(
-        movie,
-        'Network error',
-        'The stream was interrupted before playback could finish. Check your connection and retry.',
-        { showRetry: true }
-      );
-      toast('Network error while streaming video.');
-      return;
-    }
-
-    // For decode (3) or source-not-supported (4), verify via a 1-byte Range probe
-    // that the real problem is a codec/container issue — NOT HTTP 401/403/404/SW/network!
-    if ((errorCode === 3 || errorCode === 4) && !usingConvertedPlayback && !currentFallbackAttempted) {
-      currentFallbackAttempted = true;
-      showLoading(true, 'Checking stream before compatibility mode…', {
-        stage: 'Diagnosing',
-        indeterminate: true
-      });
-
-      const probe = await probeStreamBeforeConversion(movie, thisPlayback);
-      if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
-
-      if (!probe.ok) {
-        if (probe.kind === 'cancelled') return;
-        if (probe.kind === 'auth') {
-          pendingResumeOnReconnect = true;
-          token = '';
-          tokenExpiry = 0;
-          driveConnected = false;
-          sessionStorage.removeItem('cp_access_token');
-          sessionStorage.removeItem('cp_token_expiry');
-          clearWorkerToken();
-          setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
-          showPlaybackFailure(movie, 'Session expired', probe.message, {
-            showReconnect: true,
-            showRetry: false
-          });
-          return;
-        }
-        showPlaybackFailure(
-          movie,
-          probe.kind === 'sw' ? 'Streaming inactive' : 'Stream error',
-          probe.message,
-          { showRetry: true }
-        );
-        toast(probe.message);
-        return;
-      }
-
-      // Confirmed real media bytes failed native decoding.
-      // 1) Try Range-based Streaming Engine FIRST (unlimited file size: 3, 4, 5, 6+ GB,
-      //    supports AC-3 / E-AC-3 audio and live multi-language switching!).
-      const streamResult = await startStreamPlayer(movie, thisPlayback, {
-        startTime: getPosition(movie)
-      });
-      if (thisPlayback !== playbackVersion || currentMovie !== movie) return;
-      if (streamResult.ok) return;
-      if (streamResult.kind === 'cancelled') return;
-      if (streamResult.kind === 'auth') {
-        pendingResumeOnReconnect = true;
-        showPlaybackFailure(movie, 'Session expired', streamResult.message, {
-          showReconnect: true,
-          showRetry: false
-        });
-        return;
-      }
-
-      // 2) Only fall back to FFmpeg.wasm if the file fits under the 1.8 GB WASM cap.
-      const knownBytes = Number(probe.size) || Number(movie.size) || 0;
-      if (knownBytes > 0 && knownBytes <= MAX_CONVERSION_BYTES) {
-        toast('Direct streaming could not decode this codec. Trying FFmpeg compatibility mode…');
-        convertForBrowserPlayback(movie, thisPlayback, knownBytes);
-        return;
-      }
-      let pendingAuthError = null;
-
-function isMediaActivelyPlaying() {
-  if (usingStreamPlayer && activeStreamPlayer) {
-    return !activeStreamPlayer.isPaused() && !activeStreamPlayer.ended;
-  }
-  return !video.paused && !video.ended && video.readyState >= 2;
-}
-
-function showAuthExpiredDeferred(movie) {
-  if (isMediaActivelyPlaying()) {
-    pendingAuthError = { movie };
-    toast('Google session expired — playback will continue from buffer. Reconnect before the buffer runs out.');
-    return;
-  }
-  showPlaybackFailure(
-    movie,
-    'Session expired',
-    'Your Google Drive session expired (HTTP 401). Reconnect to resume where you left off.',
-    { showReconnect: true, showRetry: false }
-  );
-}
-
-video.addEventListener('waiting', () => {
-  if (pendingAuthError && currentMovie === pendingAuthError.movie) {
-    showPlaybackFailure(
-      currentMovie,
-      'Session expired',
-      'Your Google Drive session expired (HTTP 401). Reconnect to resume where you left off.',
-      { showReconnect: true, showRetry: false }
-    );
-  }
-});
-
-video.addEventListener('playing', () => {
-  if (pendingAuthError) {
-    showLoading(false); // hide modal if it was shown
-  }
-});
-
-      // 3) Large (>1.8 GB) file with codec unsupported even by the Streaming Engine (e.g. DTS / legacy Xvid).
-      showPlaybackFailure(
-        movie,
-        'Unsupported codec',
-        streamResult.message ||
-          `This ${formatBytes(knownBytes)} file uses a codec that browsers cannot decode directly. Open it in Google Drive or VLC.`,
-        { showRetry: true }
-      );
-      toast(streamResult.message || 'Unsupported codec for direct browser streaming.');
-      return;
-    }
-
-    const details = video.error?.message ? ` (${video.error.message})` : '';
-    const message = usingConvertedPlayback
-      ? `The converted MP4 could not be decoded by this browser${details}.`
-      : `Playback failed (media error ${errorCode}). Try another file or use a supported H.264/AAC video${details}.`;
-
-    showPlaybackFailure(movie, 'Playback error', message, { showRetry: true });
-    toast(message);
-  });
-
-  let streamSeekTimer = null;
-  $('seek').addEventListener('input', () => {
-    const dur = mediaDuration();
-    if (!dur) return;
-    const target = (Number($('seek').value) / 1000) * dur;
-    if (usingStreamPlayer && activeStreamPlayer) {
-      $('currentTime').textContent = fmt(target);
-      clearTimeout(streamSeekTimer);
-      streamSeekTimer = setTimeout(() => mediaSeekTo(target), 160);
-      return;
-    }
-    mediaSeekTo(target);
-  });
-  $('seek').addEventListener('change', () => {
-    if (!usingStreamPlayer || !activeStreamPlayer) return;
-    const dur = mediaDuration();
-    if (!dur) return;
-    clearTimeout(streamSeekTimer);
-    mediaSeekTo((Number($('seek').value) / 1000) * dur);
-  });
-
-  $('volume').addEventListener('input', () => {
-    video.volume = Number($('volume').value);
-    video.muted = video.volume === 0;
-    if (activeStreamPlayer) {
-      activeStreamPlayer.setVolume(video.volume);
-      activeStreamPlayer.setMuted(video.muted);
-    }
-    updateMute();
-  });
-
-  $('mute').addEventListener('click', () => {
-    video.muted = !video.muted;
-    if (activeStreamPlayer) activeStreamPlayer.setMuted(video.muted);
-    updateMute();
-  });
-
-  function updateMute() {
-    $('mute').textContent = video.muted || video.volume === 0 ? '🔇' : '🔊';
-  }
-
-  $('speed').addEventListener('change', () => {
-    const rate = Number($('speed').value);
-    video.playbackRate = rate;
-    if (activeStreamPlayer) activeStreamPlayer.setPlaybackRate(rate).catch(() => {});
-    toast(`Playback speed ${$('speed').value}x`);
-  });
-
-  $('audioTrackSelect')?.addEventListener('change', () => {
-    const idx = Number($('audioTrackSelect').value);
-    handleAudioTrackChange(idx);
-  });
-
-  $('aspectRatio').addEventListener('change', () =>
-    applyAspectRatio($('aspectRatio').value, true)
-  );
-
-  applyAspectRatio(localStorage.getItem('cp_aspect_ratio') || 'original');
-
-  $('cc').addEventListener('click', () => {
-    if (usingStreamPlayer) {
-      if (!currentMovie?.subtitle) return toast('No subtitle file supplied for this movie.');
-      streamSubtitlesEnabled = !streamSubtitlesEnabled;
-      $('cc').classList.toggle('selected', streamSubtitlesEnabled);
-      updateStreamSubtitleOverlay(mediaCurrentTime());
-      return;
-    }
-    const tracks = [...video.textTracks];
-    if (!tracks.length) return toast('No subtitle file supplied for this movie.');
-
-    const showing = tracks.some(track => track.mode === 'showing');
-    tracks.forEach(track => {
-      track.mode = showing ? 'disabled' : 'showing';
-    });
-    $('cc').classList.toggle('selected', !showing);
-  });
-
-  $('fullscreen').addEventListener('click', () => {
-    const box = $('videoBox');
-    if (document.fullscreenElement) document.exitFullscreen?.();
-    else if (box.requestFullscreen) box.requestFullscreen();
-    else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
-  });
-
-  $('cast').addEventListener('click', async () => {
-    if (video.remote?.prompt) {
-      try {
-        await video.remote.prompt();
-        toast('Opening available playback devices…');
-      } catch (error) {
-        toast(
-          error.name === 'NotFoundError'
-            ? 'No compatible cast device found.'
-            : 'Casting could not start in this browser.'
-        );
-      }
-    } else if (video.webkitShowPlaybackTargetPicker) {
-      video.webkitShowPlaybackTargetPicker();
-    } else {
-      toast('Remote playback is not supported by this browser.');
-    }
-  });
-
-  $('favoriteBtn').addEventListener('click', () =>
-    toggleFavourite(currentMovie)
-  );
-
-  $('backToMovies').addEventListener('click', () => setPage('movies'));
-
-  /* ========================================================================
-     Navigation, Search, Folder Browsing & Settings Controls
-     ======================================================================== */
-  $('nav').addEventListener('click', event => {
-    const button = event.target.closest('button[data-page]');
-    if (button) setPage(button.dataset.page);
-  });
-
-  document.querySelectorAll('[data-goto]').forEach(button =>
-    button.addEventListener('click', () => setPage(button.dataset.goto))
-  );
-
-  $('heroPlay').addEventListener('click', () => setPage('movies'));
-  $('movieSearch').addEventListener('input', renderAll);
-  $('sortMovies').addEventListener('change', renderAll);
-
-  $('menuBtn').addEventListener('click', () => {
-    $('sidebar').classList.toggle('open');
-    $('backdrop').classList.toggle('show');
-  });
-
-  $('backdrop').addEventListener('click', () => {
-    $('sidebar').classList.remove('open');
-    $('backdrop').classList.remove('show');
-  });
-
-  $('refreshBtn').addEventListener('click', () =>
-    driveConnected
-      ? loadDriveFolder().catch(error => toast(describeError(error)))
-      : signIn('select_account')
-  );
-
-  $('connectDrive').addEventListener('click', () => signIn('select_account'));
-  $('switchGoogleAccount').addEventListener('click', () =>
-    signIn('select_account')
-  );
-  $('reconnectDrive').addEventListener('click', () => signIn(''));
-  $('playerReconnectDrive')?.addEventListener('click', () => signIn(''));
-  $('selectFolder').addEventListener('click', chooseFolder);
-
-  $('refreshDrive').addEventListener('click', () =>
-    driveConnected
-      ? loadDriveFolder().catch(error => toast(describeError(error)))
-      : signIn('')
-  );
-
-  $('disconnectDrive').addEventListener('click', signOut);
-  $('folderUp').addEventListener('click', () =>
-    goUpFolder().catch(error => toast(describeError(error)))
-  );
-
-  $('clearCompatCache')?.addEventListener('click', async () => {
-    try {
-      await clearAllConvertedCache();
-      toast('Local compatibility cache cleared.');
-    } catch (error) {
-      toast(`Could not clear cache: ${describeError(error)}`);
-    }
-  });
-
-  $('searchExpand').addEventListener('click', () => {
-    const wrap = $('topSearchWrap');
-    const opening = !wrap.classList.contains('expanded');
-    wrap.classList.toggle('expanded', opening);
-    $('searchExpand').classList.toggle('selected', opening);
-
-    if (opening) setTimeout(() => $('globalSearch').focus(), 180);
-    else $('globalSearch').value = '';
-  });
-
-  $('globalSearch').addEventListener('input', () => {
-    $('movieSearch').value = $('globalSearch').value;
-    renderAll();
-    if (
-      $('globalSearch').value.trim() &&
-      !$('page-movies').classList.contains('active')
-    ) {
-      setPage('movies');
-    }
-  });
-
-  $('addManual').addEventListener('click', () => {
-    const title = $('manualTitle').value.trim();
-    const url = $('manualUrl').value.trim();
-    const subtitle = $('manualVtt').value.trim();
-
-    if (!title || !/^https?:\/\//i.test(url)) {
-      return toast('Enter a title and valid direct video URL.');
-    }
-
-    let linkExtension = '';
-    try {
-      linkExtension = fileExtension(new URL(url).pathname);
-    } catch (_) { /* handled below */ }
-
-    if (!VIDEO_EXTENSIONS.has(linkExtension)) {
-      return toast('Supported formats only: MP4, MKV, MOV, WebM, AVI and M4V.');
-    }
-
-    manualMovies.push({
-      id: `manual-${
-        window.crypto?.randomUUID ? window.crypto.randomUUID() : Date.now()
-      }`,
-      title,
-      url,
-      subtitle: subtitle || null,
-      created: Date.now(),
-      source: 'Manual'
-    });
-
-    writeJSON('cp_manual', manualMovies);
-    $('manualTitle').value = $('manualUrl').value = $('manualVtt').value = '';
-
-    if (driveConnected && currentFolder()) loadDriveFolder();
-    else loadManualOnly();
-
-    toast('Movie added.');
-  });
-
-  function renderManual() {
-    const root = $('manualList');
-    root.replaceChildren();
-
-    manualMovies.forEach((movie, index) => {
-      const row = document.createElement('div');
-      row.style.cssText =
-        'display:flex;justify-content:space-between;gap:10px;align-items:center;padding:9px 0;border-top:1px solid #383838;font-size:12px';
-
-      const title = document.createElement('span');
-      title.textContent = movie.title;
-
-      const remove = document.createElement('button');
-      remove.className = 'cbtn';
-      remove.textContent = 'Remove';
-      remove.addEventListener('click', () => {
-        manualMovies.splice(index, 1);
-        writeJSON('cp_manual', manualMovies);
-        if (driveConnected && currentFolder()) loadDriveFolder();
-        else loadManualOnly();
-      });
-
-      row.append(title, remove);
-      root.appendChild(row);
-    });
-  }
-
-  // Clear playback data only after a deliberate press-and-hold.
-  const clearButton = $('clearHistory');
-  let holdTimer = null;
-  let holdComplete = false;
-
-  clearButton.addEventListener('pointerdown', () => {
-    holdComplete = false;
-    clearButton.classList.add('holding');
-
-    holdTimer = setTimeout(() => {
-      holdComplete = true;
-      clearButton.classList.remove('holding');
-      clearButton.classList.add('progressing');
-
-      Object.keys(localStorage)
-        .filter(key => key.startsWith('cp_pos_') || key === 'cp_history')
-        .forEach(key => localStorage.removeItem(key));
-
-      render();
-      toast('Playback positions and history cleared.');
-      setTimeout(() => clearButton.classList.remove('progressing'), 650);
-    }, 1600);
-  });
-
-  ['pointerup', 'pointerleave', 'pointercancel'].forEach(type =>
-    clearButton.addEventListener(type, () => {
-      clearTimeout(holdTimer);
-      clearButton.classList.remove('holding');
-    })
-  );
-
-  clearButton.addEventListener('click', event => {
-    event.preventDefault();
-    if (!holdComplete) {
-      toast('Press and hold for 1.6 seconds to confirm.');
-    }
-  });
-
-  // Original interface motion effects: animated navigation pill, magnetic buttons and card tilt.
-  const navRoot = $('nav');
-  const navPill = document.createElement('span');
-  navPill.className = 'nav-pill';
-  navRoot.prepend(navPill);
-
-  function moveNavPill() {
-    const active = navRoot.querySelector('button.active');
-    if (active) {
-      navPill.style.transform = `translateY(${active.offsetTop}px)`;
-      navPill.style.height = `${active.offsetHeight}px`;
-    }
-  }
-
-  window.addEventListener('resize', moveNavPill);
-
-  function showLibrarySkeleton() {
-    [
-      'homeContinue',
-      'homeRecent',
-      'homeMovies',
-      'allMovies',
-      'continueGrid',
-      'recentGrid'
-    ].forEach(id => {
-      const root = $(id);
-      if (!root) return;
-      root.replaceChildren();
-
-      for (let index = 0; index < 4; index++) {
-        const card = document.createElement('article');
-        card.className = 'movie-card skeleton-card';
-        card.innerHTML = '<div class="poster"></div><h3>Loading title</h3><p>Loading</p>';
-        root.appendChild(card);
-      }
-    });
-  }
-
-  function attachTilt() {
-    if (document.body.classList.contains('motion-off')) return;
-
-    document.querySelectorAll('.movie-card:not(.skeleton-card)').forEach(card => {
-      if (card.dataset.tiltBound) return;
-      card.dataset.tiltBound = '1';
-
-      card.addEventListener('pointermove', event => {
-        if (document.body.classList.contains('motion-off')) return;
-        const rect = card.getBoundingClientRect();
-        const x = (event.clientY - rect.top) / rect.height - 0.5;
-        const y = (event.clientX - rect.left) / rect.width - 0.5;
-        card.style.transform = `perspective(650px) rotateX(${-x * 5}deg) rotateY(${
-          y * 5
-        }deg) translateY(-2px)`;
-      });
-
-      card.addEventListener('pointerleave', () => {
-        card.style.transform = '';
-      });
-    });
-  }
-
-  function addButtonMotion(button) {
-    button.addEventListener('pointermove', event => {
-      if (document.body.classList.contains('motion-off')) return;
-      const rect = button.getBoundingClientRect();
-      button.style.transform = `translate(${
-        (event.clientX - rect.left - rect.width / 2) * 0.08
-      }px, ${(event.clientY - rect.top - rect.height / 2) * 0.1}px)`;
-    });
-
-    button.addEventListener('pointerleave', () => {
-      button.style.transform = '';
-    });
-
-    button.addEventListener('click', () => {
-      if (document.body.classList.contains('motion-off')) return;
-      button.classList.remove('progressing');
-      void button.offsetWidth;
-      button.classList.add('progressing');
-      setTimeout(() => button.classList.remove('progressing'), 650);
-    });
-  }
-
-  document.querySelectorAll('.primary').forEach(addButtonMotion);
-
-  const motionToggle = $('motionToggle');
-  motionToggle.checked = localStorage.getItem('cp_motion') !== 'off';
-
-  function applyMotion() {
-    document.body.classList.toggle('motion-off', !motionToggle.checked);
-    localStorage.setItem('cp_motion', motionToggle.checked ? 'on' : 'off');
-  }
-
-  motionToggle.addEventListener('change', applyMotion);
-  applyMotion();
-
-  document.addEventListener('keydown', event => {
-    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
-      return;
-    }
-
-    if (event.code === 'Space' && currentMovie) {
-      event.preventDefault();
-      mediaTogglePlay();
-    }
-
-    if (event.key === 'ArrowLeft' && currentMovie) {
-      mediaSkip(-10);
-    }
-
-    if (event.key === 'ArrowRight' && currentMovie && mediaDuration() > 0) {
-      mediaSkip(10);
-    }
-
-    if (event.key.toLowerCase() === 'f' && currentMovie) $('fullscreen').click();
-    if (event.key.toLowerCase() === 'm' && currentMovie) $('mute').click();
-  });
-
-  window.addEventListener('beforeunload', () => {
-    savePosition(true);
-    cancelActiveConversion('Page closing.');
-    destroyStreamPlayer();
-    if (activeConvertedUrl) URL.revokeObjectURL(activeConvertedUrl);
-    ffmpegResourceUrls.forEach(url => URL.revokeObjectURL(url));
-  });
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') savePosition(true);
-  });
-  /* ═══════════════════════════════════════════════════════════════════
-   PLAYER OVERLAY CONTROLLER
-   Purely additive — does not interfere with app.js listeners.
-   ═══════════════════════════════════════════════════════════════════ */
-(function () {
-  const box     = document.getElementById('videoBox');
-  const overlay = document.getElementById('playerOverlay');
-  const video   = document.getElementById('video');
-  if (!box || !overlay || !video) return;
-
-  /* ── 1. Auto-hide overlay ──────────────────────────────────────── */
-  let hideTimer = null;
-  function showOverlay() {
-    box.classList.add('ov-active');
-    clearTimeout(hideTimer);
-    if (!video.paused) {
-      hideTimer = setTimeout(() => box.classList.remove('ov-active'), 3000);
-    }
-  }
-  function hideOverlay() {
-    clearTimeout(hideTimer);
-    box.classList.remove('ov-active');
-  }
-  ['mousemove', 'mousedown', 'touchstart', 'keydown'].forEach(ev =>
-    box.addEventListener(ev, showOverlay, { passive: true })
-  );
-  video.addEventListener('play',  showOverlay);
-  video.addEventListener('pause', () => { clearTimeout(hideTimer); box.classList.add('ov-active'); });
-  box.addEventListener('mouseleave', () => { if (!video.paused) hideOverlay(); });
-
-  /* ── 2. Play/Pause icon sync ───────────────────────────────────── */
-  const playIcon = document.getElementById('ovPlayIcon');
-  const playBtn  = document.getElementById('playPause');
-  function syncPlayIcon() {
-    if (!playIcon) return;
-    playIcon.innerHTML = video.paused
-      ? '<path d="M8 5v14l11-7z"/>'
-      : '<path d="M7 5h4v14H7zM13 5h4v14h-4z"/>';
-    playBtn && playBtn.classList.toggle('playing', !video.paused);
-  }
-  video.addEventListener('play',  syncPlayIcon);
-  video.addEventListener('pause', syncPlayIcon);
-  document.addEventListener('DOMContentLoaded', syncPlayIcon);
-
-  /* ── 3. Seek fill sync ─────────────────────────────────────────── */
-  const seekFill = document.getElementById('ovSeekFill');
-  const seek     = document.getElementById('seek');
-  function syncSeekFill() {
-    if (!seekFill || !seek) return;
-    seekFill.style.width = (seek.value / seek.max * 100) + '%';
-  }
-  seek && seek.addEventListener('input', syncSeekFill);
-  video.addEventListener('timeupdate', () => {
-    if (seek && video.duration) {
-      seek.value = Math.round((video.currentTime / video.duration) * 1000);
-      syncSeekFill();
-    }
-  });
-
-  /* ── 4. Language panel ─────────────────────────────────────────── */
-  const langBtn   = document.getElementById('ovLanguage');
-  const langPanel = document.getElementById('ovLangPanel');
-  const langList  = document.getElementById('ovLangList');
-  const langBadge = document.getElementById('ovLangBadge');
-  const nativeSel = document.getElementById('audioTrackSelect'); // app.js target
-
-  function closePanels() {
-    document.querySelectorAll('.ov-panel').forEach(p => p.hidden = true);
-    document.querySelectorAll('.ov-round, .ov-icon').forEach(b => b.classList.remove('active'));
-  }
-  function togglePanel(panel, btn) {
-    const wasOpen = !panel.hidden;
-    closePanels();
-    if (!wasOpen) { panel.hidden = false; btn && btn.classList.add('active'); }
-  }
-
-  langBtn && langBtn.addEventListener('click', e => {
-    e.stopPropagation();
-    togglePanel(langPanel, langBtn);
-    if (!langPanel.hidden) refreshLanguages();
-  });
-  document.getElementById('ovLangClose')?.addEventListener('click', closePanels);
-
-  /* Build the language list from any available source:
-       1) native video.audioTracks (Safari / some Chrome)
-       2) the existing #audioTrackSelect options (app.js)
-       3) fallback single "Original" */
-  function collectTracks() {
-    const out = [];
-    // Native AudioTrackList
-    if (video.audioTracks && video.audioTracks.length) {
-      for (let i = 0; i < video.audioTracks.length; i++) {
-        const t = video.audioTracks[i];
-        out.push({
-          id: i,
-          label: t.label || t.language || ('Track ' + (i + 1)),
-          code: (t.language || '').slice(0, 2).toUpperCase() || '—',
-          enabled: t.enabled
-        });
-      }
-    }
-    // Fallback / merge with native <select> populated by app.js
-    if (!out.length && nativeSel && nativeSel.options.length) {
-      Array.from(nativeSel.options).forEach((opt, i) => {
-        out.push({
-          id: i,
-          label: opt.textContent.trim() || ('Track ' + (i + 1)),
-          code: (opt.value || '').slice(0, 2).toUpperCase() || '—',
-          enabled: i === 0
-        });
-      });
-    }
-    return out;
-  }
-
-  function refreshLanguages() {
-    if (!langList) return;
-    const tracks = collectTracks();
-    langList.innerHTML = '';
-    if (!tracks.length) {
-      langList.innerHTML = '<div class="ov-lang-empty">This video exposes a single audio track. Multi-language files will list every language here automatically.</div>';
-      return;
-    }
-    tracks.forEach(t => {
-      const btn = document.createElement('button');
-      btn.className = 'ov-lang-item' + (t.enabled ? ' selected' : '');
-      btn.setAttribute('role', 'option');
-      btn.setAttribute('aria-selected', t.enabled ? 'true' : 'false');
-      btn.innerHTML = `<span>${t.label}</span><span class="lang-code">${t.code}</span>`;
-      btn.addEventListener('click', () => selectLanguage(t.id));
-      langList.appendChild(btn);
-    });
-    // Update badge with the active track's 2-letter code
-    const active = tracks.find(t => t.enabled) || tracks[0];
-    if (active && langBadge) langBadge.textContent = active.code;
-  }
-
-  function selectLanguage(id) {
-    // 1) Native AudioTrack
-    if (video.audioTracks && video.audioTracks.length > id) {
-      for (let i = 0; i < video.audioTracks.length; i++) {
-        video.audioTracks[i].enabled = (i === id);
-      }
-    }
-    // 2) Sync the hidden native select that app.js may be listening to
-    if (nativeSel && nativeSel.options.length > id) {
-      nativeSel.selectedIndex = id;
-      nativeSel.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-    refreshLanguages();
-    // Reflect on the button badge immediately
-    const tracks = collectTracks();
-    const active = tracks[id];
-    if (active && langBadge) langBadge.textContent = active.code;
-  }
-
-  // Keep the badge synced if app.js updates the native select directly
-  nativeSel && nativeSel.addEventListener('change', () => {
-    refreshLanguages();
-  });
-
-  /* ── 5. Settings panel ─────────────────────────────────────────── */
-  const settingsBtn   = document.getElementById('ovSettings');
-  const settingsPanel = document.getElementById('ovSettingsPanel');
-  settingsBtn && settingsBtn.addEventListener('click', e => {
-    e.stopPropagation();
-    togglePanel(settingsPanel, settingsBtn);
-  });
-  document.getElementById('ovSettingsClose')?.addEventListener('click', closePanels);
-
-  /* ── 6. Back / Exit ────────────────────────────────────────────── */
-  document.getElementById('ovBack')?.addEventListener('click', () => {
-    document.getElementById('backToMovies')?.click();
-  });
-  document.getElementById('ovExit')?.addEventListener('click', () => {
-    document.getElementById('backToMovies')?.click();
-  });
-
-  /* ── 7. Rewind button (left rail) ──────────────────────────────── */
-  document.getElementById('ovRewind')?.addEventListener('click', () => {
-    document.getElementById('back10')?.click();
-  });
-
-  /* ── 8. CC / Volume shortcuts in top bar ──────────────────────── */
-  document.getElementById('ovCC')?.addEventListener('click', () => document.getElementById('cc')?.click());
-  document.getElementById('ovVolume')?.addEventListener('click', () => {
-    settingsPanel.hidden = false;
-    settingsBtn?.classList.add('active');
-    langPanel.hidden = true;
-  });
-  document.getElementById('ovAutoplay')?.addEventListener('click', () => {
-    settingsPanel.hidden = false;
-    settingsBtn?.classList.add('active');
-    langPanel.hidden = true;
-  });
-
-  /* ── 9. Lock ───────────────────────────────────────────────────── */
-  document.getElementById('ovLock')?.addEventListener('click', () => {
-    box.classList.toggle('ov-locked');
-    showOverlay();
-  });
-
-  /* ── 10. Brightness ────────────────────────────────────────────── */
-  const brightRange = document.getElementById('ovBrightnessRange');
-  brightRange && brightRange.addEventListener('input', () => {
-    video.style.filter = `brightness(${brightRange.value})`;
-    const c = document.getElementById('streamCanvas');
-    if (c) c.style.filter = `brightness(${brightRange.value})`;
-  });
-  document.getElementById('ovBrightness')?.addEventListener('click', e => {
-    e.stopPropagation();
-    settingsPanel.hidden = false;
-    settingsBtn?.classList.add('active');
-    langPanel.hidden = true;
-  });
-
-  /* ── 11. PiP ───────────────────────────────────────────────────── */
-  document.getElementById('ovPip')?.addEventListener('click', async () => {
-    try {
-      if (document.pictureInPictureElement) await document.exitPictureInPicture();
-      else await video.requestPictureInPicture();
-    } catch (err) { console.warn('PiP unavailable', err); }
-  });
-
-  /* ── 12. Click-outside closes panels ──────────────────────────── */
-  document.addEventListener('click', e => {
-    if (!e.target.closest('.ov-panel') && !e.target.closest('.ov-round') && !e.target.closest('.ov-icon')) {
-      closePanels();
-    }
-  });
-
-  /* ── 13. Initial population when a video loads ────────────────── */
-  video.addEventListener('loadedmetadata', () => {
-    refreshLanguages();
-    syncPlayIcon();
-  });
-
-  // Expose for debugging / app.js integration
-  window.CloudPlayerOverlay = { refreshLanguages, selectLanguage, showOverlay, hideOverlay };
-})();
-
-  // Initial state and configuration status.
-  configReady();
-  renderFolderBrowser();
-  loadManualOnly();
-  updateCompatCacheStatus();
-  restoreSession();
-    /* Expose a lookup for the detail sheet (player-overlay.js) */
-  window.__cpFindMovie = function(title){
-    return movies.find(m => (m.title || '') === title) || null;
-  };
-  window.playMovie = playMovie;
+  // ====== END OF POPUP-FREE PATCH ======
 })();
