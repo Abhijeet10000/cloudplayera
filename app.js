@@ -89,6 +89,45 @@
   let favourites = readJSON('cp_favourites', []);
   let token = '';
   let tokenExpiry = 0;
+  let refreshTimer = null;
+let swKeepAliveTimer = null;
+
+function scheduleTokenRefresh() {
+  clearTimeout(refreshTimer);
+  if (!token || !tokenExpiry) return;
+
+  // Silently refresh 5 minutes before expiry
+  const refreshInMs = Math.max(60000, tokenExpiry - Date.now() - 5 * 60 * 1000);
+  refreshTimer = setTimeout(async () => {
+    if (!driveConnected) return;
+    try {
+      const response = await requestGoogleToken(''); // silent refresh (no popup)
+      token = response.access_token;
+      tokenExpiry = Date.now() + (Number(response.expires_in) || 3600) * 1000;
+      saveSession();
+      await sendTokenToWorker();
+      scheduleTokenRefresh();
+    } catch (_) {
+      // If silent refresh fails (e.g., browser blocked 3rd-party cookie),
+      // don't kill playback immediately; wait for a real 401.
+    }
+  }, refreshInMs);
+}
+
+function startSwKeepAlive() {
+  stopSwKeepAlive();
+  // Ping sw.js every 25 seconds while playing so Chrome doesn't terminate it
+  swKeepAliveTimer = setInterval(() => {
+    if (token && tokenExpiry > Date.now() + 10000) {
+      sendTokenToWorker();
+    }
+  }, 25000);
+}
+
+function stopSwKeepAlive() {
+  clearInterval(swKeepAliveTimer);
+  swKeepAliveTimer = null;
+}
   let accountEmail = '';
   let driveConnected = false;
   let tokenClient = null;
