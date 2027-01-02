@@ -283,7 +283,7 @@
 
   // Expose for debugging / app.js integration if needed
   window.CloudPlayerOverlay = { showOverlay, hideOverlay, refreshLanguages, selectLanguage };
-})();
+
   /* ── 6. Pre-play detail sheet ──────────────────────────────────── */
   const sheet      = $('detailSheet');
   const sheetArt   = $('detailArt');
@@ -423,3 +423,4 @@
       openDetail(movie);
     }
   }, true);
+   })();
