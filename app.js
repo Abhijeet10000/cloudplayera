@@ -9,6 +9,7 @@
  *  - Verified IndexedDB caching (writes only after playback metadata loads) with
  *    LRU eviction, quota safety, fast metadata-only miss checks, and UI controls.
  */
+
 (() => {
   'use strict';
 
@@ -4268,6 +4269,246 @@
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') savePosition(true);
   });
+  /* ═══════════════════════════════════════════════════════════════════
+   PLAYER OVERLAY CONTROLLER
+   Purely additive — does not interfere with app.js listeners.
+   ═══════════════════════════════════════════════════════════════════ */
+(function () {
+  const box     = document.getElementById('videoBox');
+  const overlay = document.getElementById('playerOverlay');
+  const video   = document.getElementById('video');
+  if (!box || !overlay || !video) return;
+
+  /* ── 1. Auto-hide overlay ──────────────────────────────────────── */
+  let hideTimer = null;
+  function showOverlay() {
+    box.classList.add('ov-active');
+    clearTimeout(hideTimer);
+    if (!video.paused) {
+      hideTimer = setTimeout(() => box.classList.remove('ov-active'), 3000);
+    }
+  }
+  function hideOverlay() {
+    clearTimeout(hideTimer);
+    box.classList.remove('ov-active');
+  }
+  ['mousemove', 'mousedown', 'touchstart', 'keydown'].forEach(ev =>
+    box.addEventListener(ev, showOverlay, { passive: true })
+  );
+  video.addEventListener('play',  showOverlay);
+  video.addEventListener('pause', () => { clearTimeout(hideTimer); box.classList.add('ov-active'); });
+  box.addEventListener('mouseleave', () => { if (!video.paused) hideOverlay(); });
+
+  /* ── 2. Play/Pause icon sync ───────────────────────────────────── */
+  const playIcon = document.getElementById('ovPlayIcon');
+  const playBtn  = document.getElementById('playPause');
+  function syncPlayIcon() {
+    if (!playIcon) return;
+    playIcon.innerHTML = video.paused
+      ? '<path d="M8 5v14l11-7z"/>'
+      : '<path d="M7 5h4v14H7zM13 5h4v14h-4z"/>';
+    playBtn && playBtn.classList.toggle('playing', !video.paused);
+  }
+  video.addEventListener('play',  syncPlayIcon);
+  video.addEventListener('pause', syncPlayIcon);
+  document.addEventListener('DOMContentLoaded', syncPlayIcon);
+
+  /* ── 3. Seek fill sync ─────────────────────────────────────────── */
+  const seekFill = document.getElementById('ovSeekFill');
+  const seek     = document.getElementById('seek');
+  function syncSeekFill() {
+    if (!seekFill || !seek) return;
+    seekFill.style.width = (seek.value / seek.max * 100) + '%';
+  }
+  seek && seek.addEventListener('input', syncSeekFill);
+  video.addEventListener('timeupdate', () => {
+    if (seek && video.duration) {
+      seek.value = Math.round((video.currentTime / video.duration) * 1000);
+      syncSeekFill();
+    }
+  });
+
+  /* ── 4. Language panel ─────────────────────────────────────────── */
+  const langBtn   = document.getElementById('ovLanguage');
+  const langPanel = document.getElementById('ovLangPanel');
+  const langList  = document.getElementById('ovLangList');
+  const langBadge = document.getElementById('ovLangBadge');
+  const nativeSel = document.getElementById('audioTrackSelect'); // app.js target
+
+  function closePanels() {
+    document.querySelectorAll('.ov-panel').forEach(p => p.hidden = true);
+    document.querySelectorAll('.ov-round, .ov-icon').forEach(b => b.classList.remove('active'));
+  }
+  function togglePanel(panel, btn) {
+    const wasOpen = !panel.hidden;
+    closePanels();
+    if (!wasOpen) { panel.hidden = false; btn && btn.classList.add('active'); }
+  }
+
+  langBtn && langBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    togglePanel(langPanel, langBtn);
+    if (!langPanel.hidden) refreshLanguages();
+  });
+  document.getElementById('ovLangClose')?.addEventListener('click', closePanels);
+
+  /* Build the language list from any available source:
+       1) native video.audioTracks (Safari / some Chrome)
+       2) the existing #audioTrackSelect options (app.js)
+       3) fallback single "Original" */
+  function collectTracks() {
+    const out = [];
+    // Native AudioTrackList
+    if (video.audioTracks && video.audioTracks.length) {
+      for (let i = 0; i < video.audioTracks.length; i++) {
+        const t = video.audioTracks[i];
+        out.push({
+          id: i,
+          label: t.label || t.language || ('Track ' + (i + 1)),
+          code: (t.language || '').slice(0, 2).toUpperCase() || '—',
+          enabled: t.enabled
+        });
+      }
+    }
+    // Fallback / merge with native <select> populated by app.js
+    if (!out.length && nativeSel && nativeSel.options.length) {
+      Array.from(nativeSel.options).forEach((opt, i) => {
+        out.push({
+          id: i,
+          label: opt.textContent.trim() || ('Track ' + (i + 1)),
+          code: (opt.value || '').slice(0, 2).toUpperCase() || '—',
+          enabled: i === 0
+        });
+      });
+    }
+    return out;
+  }
+
+  function refreshLanguages() {
+    if (!langList) return;
+    const tracks = collectTracks();
+    langList.innerHTML = '';
+    if (!tracks.length) {
+      langList.innerHTML = '<div class="ov-lang-empty">This video exposes a single audio track. Multi-language files will list every language here automatically.</div>';
+      return;
+    }
+    tracks.forEach(t => {
+      const btn = document.createElement('button');
+      btn.className = 'ov-lang-item' + (t.enabled ? ' selected' : '');
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', t.enabled ? 'true' : 'false');
+      btn.innerHTML = `<span>${t.label}</span><span class="lang-code">${t.code}</span>`;
+      btn.addEventListener('click', () => selectLanguage(t.id));
+      langList.appendChild(btn);
+    });
+    // Update badge with the active track's 2-letter code
+    const active = tracks.find(t => t.enabled) || tracks[0];
+    if (active && langBadge) langBadge.textContent = active.code;
+  }
+
+  function selectLanguage(id) {
+    // 1) Native AudioTrack
+    if (video.audioTracks && video.audioTracks.length > id) {
+      for (let i = 0; i < video.audioTracks.length; i++) {
+        video.audioTracks[i].enabled = (i === id);
+      }
+    }
+    // 2) Sync the hidden native select that app.js may be listening to
+    if (nativeSel && nativeSel.options.length > id) {
+      nativeSel.selectedIndex = id;
+      nativeSel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    refreshLanguages();
+    // Reflect on the button badge immediately
+    const tracks = collectTracks();
+    const active = tracks[id];
+    if (active && langBadge) langBadge.textContent = active.code;
+  }
+
+  // Keep the badge synced if app.js updates the native select directly
+  nativeSel && nativeSel.addEventListener('change', () => {
+    refreshLanguages();
+  });
+
+  /* ── 5. Settings panel ─────────────────────────────────────────── */
+  const settingsBtn   = document.getElementById('ovSettings');
+  const settingsPanel = document.getElementById('ovSettingsPanel');
+  settingsBtn && settingsBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    togglePanel(settingsPanel, settingsBtn);
+  });
+  document.getElementById('ovSettingsClose')?.addEventListener('click', closePanels);
+
+  /* ── 6. Back / Exit ────────────────────────────────────────────── */
+  document.getElementById('ovBack')?.addEventListener('click', () => {
+    document.getElementById('backToMovies')?.click();
+  });
+  document.getElementById('ovExit')?.addEventListener('click', () => {
+    document.getElementById('backToMovies')?.click();
+  });
+
+  /* ── 7. Rewind button (left rail) ──────────────────────────────── */
+  document.getElementById('ovRewind')?.addEventListener('click', () => {
+    document.getElementById('back10')?.click();
+  });
+
+  /* ── 8. CC / Volume shortcuts in top bar ──────────────────────── */
+  document.getElementById('ovCC')?.addEventListener('click', () => document.getElementById('cc')?.click());
+  document.getElementById('ovVolume')?.addEventListener('click', () => {
+    settingsPanel.hidden = false;
+    settingsBtn?.classList.add('active');
+    langPanel.hidden = true;
+  });
+  document.getElementById('ovAutoplay')?.addEventListener('click', () => {
+    settingsPanel.hidden = false;
+    settingsBtn?.classList.add('active');
+    langPanel.hidden = true;
+  });
+
+  /* ── 9. Lock ───────────────────────────────────────────────────── */
+  document.getElementById('ovLock')?.addEventListener('click', () => {
+    box.classList.toggle('ov-locked');
+    showOverlay();
+  });
+
+  /* ── 10. Brightness ────────────────────────────────────────────── */
+  const brightRange = document.getElementById('ovBrightnessRange');
+  brightRange && brightRange.addEventListener('input', () => {
+    video.style.filter = `brightness(${brightRange.value})`;
+    const c = document.getElementById('streamCanvas');
+    if (c) c.style.filter = `brightness(${brightRange.value})`;
+  });
+  document.getElementById('ovBrightness')?.addEventListener('click', e => {
+    e.stopPropagation();
+    settingsPanel.hidden = false;
+    settingsBtn?.classList.add('active');
+    langPanel.hidden = true;
+  });
+
+  /* ── 11. PiP ───────────────────────────────────────────────────── */
+  document.getElementById('ovPip')?.addEventListener('click', async () => {
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
+      else await video.requestPictureInPicture();
+    } catch (err) { console.warn('PiP unavailable', err); }
+  });
+
+  /* ── 12. Click-outside closes panels ──────────────────────────── */
+  document.addEventListener('click', e => {
+    if (!e.target.closest('.ov-panel') && !e.target.closest('.ov-round') && !e.target.closest('.ov-icon')) {
+      closePanels();
+    }
+  });
+
+  /* ── 13. Initial population when a video loads ────────────────── */
+  video.addEventListener('loadedmetadata', () => {
+    refreshLanguages();
+    syncPlayIcon();
+  });
+
+  // Expose for debugging / app.js integration
+  window.CloudPlayerOverlay = { refreshLanguages, selectLanguage, showOverlay, hideOverlay };
+})();
 
   // Initial state and configuration status.
   configReady();
