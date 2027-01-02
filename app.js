@@ -1216,6 +1216,7 @@
     const controller = new AbortController();
     activeProbeController = controller;
     const timer = setTimeout(() => controller.abort(), 8000);
+  
 
     try {
       const response = await fetch(buildProbeUrl(movie.url), {
@@ -2043,27 +2044,33 @@
             : null
         );
       }
-    } else if (data.type === 'CP_STREAM_AUTH_REQUIRED') {
-      recordStreamEvent(data);
-      savePosition();
-      pendingResumeOnReconnect = Boolean(currentMovie?.driveId);
-      token = '';
-      tokenExpiry = 0;
-      driveConnected = false;
-      sessionStorage.removeItem('cp_access_token');
-      sessionStorage.removeItem('cp_token_expiry');
-      clearWorkerToken();
-      setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
-      toast('Google session expired. Reconnect to continue playback.');
-      if (currentMovie && (!data.fileId || currentMovie.driveId === data.fileId)) {
-        cancelActiveConversion('Session expired.');
-        showPlaybackFailure(
-          currentMovie,
-          'Session expired',
-          'Your Google Drive session expired (HTTP 401). Reconnect to resume where you left off.',
-          { showReconnect: true, showRetry: false }
-        );
-      }
+   } else if (data.type === 'CP_STREAM_AUTH_REQUIRED') {
+  recordStreamEvent(data);
+  savePosition();
+  pendingResumeOnReconnect = Boolean(currentMovie?.driveId);
+  token = '';
+  tokenExpiry = 0;
+  driveConnected = false;
+  sessionStorage.removeItem('cp_access_token');
+  sessionStorage.removeItem('cp_token_expiry');
+  clearWorkerToken();
+  setDriveStatus('Google session expired. Reconnect / Refresh Session.', false);
+  toast('Google session expired. Reconnect to continue playback.');
+  if (currentMovie && (!data.fileId || currentMovie.driveId === data.fileId)) {
+    cancelActiveConversion('Session expired.');
+    showAuthExpiredDeferred(currentMovie);
+  }
+}
+  }
+     let lastAuthNotifyAt = 0;
+
+function notifyAuthRequired(data) {
+  const now = Date.now();
+  if (now - lastAuthNotifyAt < 30000) return; // max once per 30s
+  lastAuthNotifyAt = now;
+  // ... existing CP_STREAM_AUTH_REQUIRED logic
+}                                       
+                                            
     } else if (data.type === 'CP_STREAM_ERROR') {
       recordStreamEvent(data);
       if (currentMovie && (!data.fileId || currentMovie.driveId === data.fileId) && !usingConvertedPlayback) {
@@ -3825,6 +3832,45 @@
         convertForBrowserPlayback(movie, thisPlayback, knownBytes);
         return;
       }
+      let pendingAuthError = null;
+
+function isMediaActivelyPlaying() {
+  if (usingStreamPlayer && activeStreamPlayer) {
+    return !activeStreamPlayer.isPaused() && !activeStreamPlayer.ended;
+  }
+  return !video.paused && !video.ended && video.readyState >= 2;
+}
+
+function showAuthExpiredDeferred(movie) {
+  if (isMediaActivelyPlaying()) {
+    pendingAuthError = { movie };
+    toast('Google session expired — playback will continue from buffer. Reconnect before the buffer runs out.');
+    return;
+  }
+  showPlaybackFailure(
+    movie,
+    'Session expired',
+    'Your Google Drive session expired (HTTP 401). Reconnect to resume where you left off.',
+    { showReconnect: true, showRetry: false }
+  );
+}
+
+video.addEventListener('waiting', () => {
+  if (pendingAuthError && currentMovie === pendingAuthError.movie) {
+    showPlaybackFailure(
+      currentMovie,
+      'Session expired',
+      'Your Google Drive session expired (HTTP 401). Reconnect to resume where you left off.',
+      { showReconnect: true, showRetry: false }
+    );
+  }
+});
+
+video.addEventListener('playing', () => {
+  if (pendingAuthError) {
+    showLoading(false); // hide modal if it was shown
+  }
+});
 
       // 3) Large (>1.8 GB) file with codec unsupported even by the Streaming Engine (e.g. DTS / legacy Xvid).
       showPlaybackFailure(
